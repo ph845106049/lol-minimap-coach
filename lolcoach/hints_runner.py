@@ -24,6 +24,7 @@ import cv2
 import numpy as np
 
 from .compliance import COMPLIANCE, live_gate
+from .gamephase import GamePhaseGate
 from .hints import HintPolicy
 from .overlay import (FloatingHintWindow, card_size, composite, grab_desktop,
                       save_card)
@@ -262,6 +263,7 @@ def run_live_hints(args) -> dict:
             for hint in policy.update(evs):
                 win.show(hint)
                 shown += 1
+            win.poll()  # 每帧必 poll：泵消息 + 到期隐藏，否则提示永不关闭
             if idx % fps == 0:
                 print(f"\r[live] {idx} 帧  提示 {shown}", end="", flush=True)
             if t_end is not None and time.monotonic() >= t_end:
@@ -279,20 +281,311 @@ def run_live_hints(args) -> dict:
     return report
 
 
+# ---------------------------------------------------------------- 连续回放模式
+
+def run_replay_hints(args) -> dict:
+    """完整录像连续回放：检测/事件/提示全部按视频时间轴实时驱动。
+
+    与离线模式（``run_hints``）的区别：
+    - 离线模式先跑完全片再逐条补截图，悬浮窗只是取证道具；
+    - 回放模式逐帧消费事件，提示在事件发生的视频时刻**立即弹出**，
+      并按 wall-clock 时长自动消失（每帧 ``win.poll()``），
+      与真实对局中的使用方式一致。
+
+    同时对每帧做过期审计：提示 ``expires_at`` 到点后若窗口仍可见，
+    记一次 ``expiry_violation``——这是「poll 是否被持续调用」的直接证据。
+    """
+    _ensure(args, config=None, backend=None, out=None, roi=None, roi_json=None,
+            stride=1, max_frames=0, start=0.0, end=0.0, speed=0.0,
+            no_window=False, max_hints=0, evidence_dir=None,
+            no_display=False, monitor_interval=5.0, repeat=1, min_seconds=0.0)
+    from .capture import ROILocator, VideoSource, resolve_roi
+    from .config import load_config
+    from .detector import build_detector
+    from .events import EventEngine
+    from .static_filter import StaticSuppressor
+    from .sysmon import ResourceMonitor
+    from .tracker import CentroidTracker
+
+    cfg = load_config(args.config)
+    if args.backend:
+        cfg["detector"]["backend"] = args.backend
+    stem = Path(args.source).stem
+    out_root = Path(args.out or f"out/replay/{stem}")
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    src = VideoSource(args.source)
+    locator = ROILocator(cfg, every=int(cfg["roi"].get("relocate_every", 45)),
+                         min_iou=float(cfg["roi"].get("relocate_min_iou", 0.55)))
+    detector = build_detector(cfg)
+    tracker = CentroidTracker(cfg)
+    sf = cfg["detector"].get("static_filter", {})
+    suppressor = StaticSuppressor(
+        cell=int(sf.get("cell", 16)), static_frames=int(sf.get("static_frames", 75)),
+        jitter=float(sf.get("jitter", 8.0)), gap_reset=int(sf.get("gap_reset", 15))) \
+        if sf.get("enabled", True) else None
+    gate = GamePhaseGate(cfg)
+    policy = HintPolicy(cfg)
+
+    overlay_cfg = dict(cfg["hints"]["overlay"])
+    for k, argk in (("position", "overlay_position"),
+                    ("opacity", "overlay_opacity"),
+                    ("font_size", "overlay_font_size"),
+                    ("duration_ms", "overlay_duration_ms")):
+        v = getattr(args, argk, None)
+        if v is not None:
+            overlay_cfg[k] = v
+    win = None if args.no_window else FloatingHintWindow(overlay_cfg)
+
+    monitor = ResourceMonitor(out_root / "resources.jsonl",
+                              interval=float(args.monitor_interval))
+    monitor.start()
+
+    if args.roi:
+        cfg["roi"]["mode"] = "fixed"
+    fixed_roi = None
+    engine: Optional[EventEngine] = None
+    fps = src.fps
+    speed = float(args.speed) if args.speed and args.speed > 0 else 1.0
+    pace = speed > 0
+    start_s = float(args.start or 0)
+    end_s = float(args.end or 0)
+    if start_s > 0:
+        src.cap.set(cv2.CAP_PROP_POS_MSEC, start_s * 1000.0)
+        gate.reset_content()
+    idx = int(start_s * fps) - 1
+    t_wall0 = time.perf_counter()
+    t_pass0, idx_pass0 = t_wall0, idx
+
+    hints_shown: List[dict] = []
+    expiry_violations = 0
+    lat = {"det": [], "frame": []}
+    roi_sizes: List[int] = []
+    processed = skipped_phase = 0
+    passes = 0
+    ev_dir = Path(args.evidence_dir) if args.evidence_dir else out_root / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    repeat = max(1, int(args.repeat))
+    min_seconds = float(args.min_seconds or 0)
+    t_first_frame = None
+    evidence_every = float(getattr(args, "evidence_every", 0) or 0)
+    t_last_ev = time.perf_counter()
+    snap_i = 0
+
+    try:
+        while True:
+            frame, _rd = src.read()
+            if frame is None:
+                # 片尾：按 --repeat / --min-seconds 决定是否重放（长时稳定性跑）
+                elapsed = time.perf_counter() - t_wall0
+                passes += 1
+                if passes < repeat or (min_seconds and elapsed < min_seconds):
+                    if engine is not None:
+                        engine.flush()
+                        engine.finalize()
+                    src.cap.set(cv2.CAP_PROP_POS_FRAMES,
+                                int(start_s * fps) if start_s else 0)
+                    gate.reset_content()
+                    tracker = CentroidTracker(cfg)
+                    policy.reset_stream()   # 视频时间轴归零，冷却/移动记忆必须清
+                    engine = EventEngine(cfg, fixed_roi.w, fixed_roi.h, fps) \
+                        if fixed_roi is not None else None
+                    idx = int(start_s * fps) - 1
+                    t_pass0, idx_pass0 = time.perf_counter(), idx
+                    continue
+                break
+            if t_first_frame is None:
+                t_first_frame = time.perf_counter()
+            idx += 1
+            if end_s and idx / max(1e-6, fps) > end_s:
+                break
+            if (idx - int(start_s * fps)) % max(1, int(args.stride)):
+                continue
+            if args.max_frames and processed >= int(args.max_frames):
+                break
+            processed += 1
+
+            # 视频时间轴 pacing：按视频时刻推进，而不是能跑多快跑多快
+            if pace:
+                vt = (idx - idx_pass0) / max(1e-6, fps)
+                target = t_pass0 + vt / speed
+                delay = target - time.perf_counter()
+                if delay > 0:
+                    # 分段 sleep，期间持续 poll，保证提示按时消失
+                    while time.perf_counter() < target:
+                        if win is not None:
+                            win.poll()
+                        time.sleep(min(0.004, max(0.0005,
+                                       target - time.perf_counter())))
+
+            t0 = time.perf_counter()
+            if fixed_roi is None:
+                fixed_roi = resolve_roi(frame, cfg,
+                                        getattr(args, "roi_json", None),
+                                        getattr(args, "roi", None))
+                engine = EventEngine(cfg, fixed_roi.w, fixed_roi.h, fps)
+            roi = locator.update(frame, idx) if cfg["roi"]["mode"] != "fixed" \
+                else fixed_roi
+
+            in_game = gate.update(frame, roi)
+            if not in_game:
+                # 非对局画面：不喂检测，tracker 靠 gap 自然清空，
+                # 已有 slot 的 vanish 会以 video_end 收尾被提示层过滤
+                skipped_phase += 1
+                dets = []
+            else:
+                crop = roi.crop(frame)
+                roi_sizes.append(int(min(roi.w, roi.h)))
+                dets = detector.detect(crop)
+                if suppressor is not None:
+                    dets = suppressor.filter(dets, idx)
+            t1 = time.perf_counter()
+
+            tracks = tracker.update(dets, idx)
+            evs = engine.update(tracks, idx) if engine is not None else []
+            for hint in policy.update(evs):
+                if args.max_hints and len(hints_shown) >= int(args.max_hints):
+                    break
+                if win is not None:
+                    win.show(hint)
+                hints_shown.append({**hint,
+                                    "wall_t": round(time.perf_counter() - t_wall0, 2)})
+                if win is not None:
+                    cap = win.capture()
+                    if cap is not None:
+                        cv2.imwrite(str(ev_dir /
+                                        f"hint{len(hints_shown):02d}_window.png"),
+                                    cap)
+            if win is not None:
+                was_visible = win.visible
+                win.poll()
+                if was_visible and win.visible and \
+                        time.monotonic() > win.expires_at + 0.25:
+                    expiry_violations += 1
+            t2 = time.perf_counter()
+            lat["det"].append((t1 - t0) * 1000)
+            lat["frame"].append((t2 - t0) * 1000)
+
+            if not args.no_display:
+                disp = frame
+                if win is not None and win.visible and win.hint is not None:
+                    disp = composite(frame, win.hint, EVIDENCE_OVERLAY)
+                cv2.imshow("LoL minimap text hints - replay", disp)
+                cv2.waitKey(1)
+
+            if processed % 300 == 0:
+                print(f"\r[replay] {processed} 帧  提示 {len(hints_shown)}  "
+                      f"gate={'IN' if gate.in_game else 'OUT'}", end="",
+                      flush=True)
+
+            # 周期性证据：长跑时证明悬浮窗仍在正常工作（不依赖 hint 触发）
+            if evidence_every > 0 and win is not None and \
+                    time.perf_counter() - t_last_ev >= evidence_every and \
+                    win.visible:
+                t_last_ev = time.perf_counter()
+                snap_i += 1
+                hw, hh = card_size(win.cfg)
+                hx, hy = win._xy(hw, hh)
+                shot = grab_desktop((max(0, hx - 8), max(0, hy - 8),
+                                     hw + 16, hh + 16))
+                cv2.imwrite(str(ev_dir /
+                                f"periodic_{snap_i:02d}_{int(time.perf_counter() - t_wall0)}s.png"),
+                            shot)
+    finally:
+        print()
+        monitor.stop()
+        src.release()
+        if win is not None:
+            win.close()
+        cv2.destroyAllWindows()
+
+    if engine is not None:
+        engine.flush()
+        engine.finalize()
+
+    def _stats(v):
+        a = np.asarray(v, dtype=np.float64) if v else np.zeros(1)
+        return {"mean": round(float(a.mean()), 2),
+                "p95": round(float(np.percentile(a, 95)), 2),
+                "max": round(float(a.max()), 2)}
+
+    report = {
+        "mode": "replay",
+        "source": args.source,
+        "backend": getattr(detector, "backend", "bg"),
+        "video": src.info(),
+        "frames_processed": processed,
+        "frames_skipped_phase": skipped_phase,
+        "passes": max(1, passes),
+        "speed": speed,
+        "wall_seconds": round(time.perf_counter() - t_wall0, 2),
+        "compliance": COMPLIANCE,
+        "overlay": overlay_cfg,
+        "gate": gate.summary(),
+        "policy_summary": policy.summary(),
+        "engine": engine.summary() if engine is not None else {},
+        "hints_total": len(hints_shown),
+        "hints": hints_shown,
+        "overlay_stats": ({
+            "show_count": win.show_count,
+            "expire_count": win.expire_count,
+            "expiry_violations": expiry_violations,
+        } if win is not None else None),
+        "latency_ms": {"detect": _stats(lat["det"]),
+                       "frame": _stats(lat["frame"])},
+        "resources": monitor.summary(),
+        "roi": {"size_min": int(min(roi_sizes)) if roi_sizes else 0,
+                "size_max": int(max(roi_sizes)) if roi_sizes else 0},
+    }
+    jp = out_root / "replay_report.json"
+    jp.write_text(json.dumps(report, ensure_ascii=False, indent=1),
+                  encoding="utf-8")
+    report["_json_path"] = str(jp)
+    return report
+
+
 # ---------------------------------------------------------------- 汇报打印
 
 def print_hints_report(rep: dict) -> None:
     ps = rep["policy_summary"]
     print("=" * 66)
-    tag = "实时屏幕" if rep.get("mode") == "live" else "录像离线"
-    print(f" 文字提示层 · {tag}  {Path(rep['source'] if 'source' in rep else 'screen').name}")
+    mode = rep.get("mode")
+    tag = {"live": "实时屏幕", "replay": "连续回放"}.get(mode, "录像离线")
+    src_name = Path(rep['source']).name if 'source' in rep else 'screen'
+    print(f" 文字提示层 · {tag}  {src_name}")
     print("=" * 66)
-    if rep.get("mode") == "offline":
+    if mode == "offline":
         sc = rep.get("selfcheck") or {}
         print(f" 素材      {rep['frames_processed']} 帧  后端 {rep.get('backend')}")
         print(f" 事件流    {rep.get('engine', {}).get('events', 0)} 条"
               f"（消失 {rep.get('engine', {}).get('by_type', {}).get('vanish', 0)}）"
               f"  迷雾合规 {'PASS' if sc.get('fog_compliant') else 'FAIL'}")
+    if mode == "replay":
+        g = rep.get("gate", {})
+        ov = rep.get("overlay_stats") or {}
+        print(f" 素材      {rep['frames_processed']} 帧"
+              f"（非对局画面跳过 {rep.get('frames_skipped_phase', 0)}）"
+              f"  后端 {rep.get('backend')}")
+        print(f" 对局闸门  进入 {g.get('entered', 0)} 次 / 退出 {g.get('exited', 0)} 次"
+              f"  拒绝明细 "
+              + " ".join(f"{k.split('reject_')[1]}={v}" for k, v in
+                         sorted(g.items()) if k.startswith("reject_")))
+        print(f" 悬浮窗    弹出 {ov.get('show_count', 0)} / 到期关闭 "
+              f"{ov.get('expire_count', 0)} / 过期违规 "
+              f"{ov.get('expiry_violations', 0)}")
+        lat = rep.get("latency_ms", {})
+        if lat.get("frame"):
+            print(f" 延迟      检测 {lat['detect']['mean']:.1f}ms/"
+                  f"帧(p95 {lat['detect']['p95']:.1f})  整帧 "
+                  f"{lat['frame']['mean']:.1f}ms(p95 {lat['frame']['p95']:.1f})")
+        res = rep.get("resources", {})
+        if res.get("cpu_pct"):
+            print(f" 资源      CPU 均值 {res['cpu_pct']['mean']:.1f}%"
+                  f"(峰值 {res['cpu_pct']['max']:.1f}%)  "
+                  f"内存 {res['rss_mb']['mean']:.0f}MB"
+                  f"(峰值 {res['rss_mb']['max']:.0f}MB)"
+                  + (f"  GPU {res['gpu_util_pct']['mean']:.0f}%"
+                     if res.get("gpu_util_pct") else ""))
     by = {k: v for k, v in ps.items() if k.startswith("filtered_") or k == "shown"}
     print(f" 准入      敌方消失 {ps.get('enemy_vanish_seen', 0)} → 展示 "
           f"{ps.get('shown', 0)}（展示率 {ps.get('display_rate', 0):.1%}）")

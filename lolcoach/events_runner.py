@@ -20,6 +20,7 @@ from .capture import ROILocator, VideoSource, resolve_roi
 from .config import load_config
 from .detector import build_detector
 from .events import CSV_FIELDS, VANISH, EventEngine, write_events_csv
+from .gamephase import GamePhaseGate
 from .metrics import Meter
 from .static_filter import StaticSuppressor
 from .tracker import CentroidTracker
@@ -241,6 +242,11 @@ def run_events(args, on_events=None, on_tick=None) -> dict:
         cfg["roi"]["mode"] = "fixed"
     fixed_roi = None
     engine: Optional[EventEngine] = None
+    gate_cfg = dict(cfg.get("phase_gate") or {})
+    if getattr(args, "no_phase_gate", False):
+        gate_cfg["enabled"] = False
+    gate = GamePhaseGate({"phase_gate": gate_cfg})
+    was_in_game = False
 
     m_det, m_track, m_all = Meter(), Meter(), Meter()
     stride = max(1, int(getattr(args, "stride", 1) or 1))
@@ -279,10 +285,20 @@ def run_events(args, on_events=None, on_tick=None) -> dict:
         roi = locator.update(frame, idx) if cfg["roi"]["mode"] != "fixed" else fixed_roi
         crop = roi.crop(frame)
 
+        # 非对局画面闸门：选人/大厅/加载/结算时定位器会把别的方形 UI 认成
+        # 小地图（实测 score=1.00），检测结果全是垃圾。闸门关闭期间不喂检测，
+        # 退出对局时按 video_end 收尾，避免「切到结算」被记成英雄消失。
+        in_game = gate.update(frame, roi)
+        if was_in_game and not in_game:
+            engine.flush(idx)
+            was_in_game = False
+        elif in_game:
+            was_in_game = True
+
         # ROI 突变防护：画面切走（回放结束、切到浏览器、开商店）时定位器会把
         # 别的方形 UI 认成小地图（实测把聊天记录框认成 363px 小地图，score=1.0）。
         # 这时检测结果全是垃圾，宁可喂空列表让 tracker 自然 gap，也不能污染事件流。
-        roi_ok = True
+        roi_ok = in_game
         if len(roi_sizes) >= 15:
             med = float(np.median(roi_sizes[-90:]))
             if med > 0 and abs(min(roi.w, roi.h) - med) > 0.12 * med:
@@ -364,6 +380,7 @@ def run_events(args, on_events=None, on_tick=None) -> dict:
         "finalize": final,
         "selfcheck": _selfcheck(events, engine, total_ms) if engine is not None else {},
         "static_filter": suppressor.stats() if suppressor is not None else None,
+        "phase_gate": gate.summary(),
         "csv": str(csv_path),
         "timeline": str(tl_path) if tl_path.exists() else None,
         "events": [{k: e[k] for k in CSV_FIELDS} for e in events],

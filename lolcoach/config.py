@@ -208,6 +208,21 @@ DEFAULTS: Dict[str, Any] = {
             "font_family": "Microsoft YaHei UI",
         },
     },
+    # ---------------------------------------------------------------- 对局画面闸门
+    # 区分「真的在对局里」与「选人/大厅/加载/结算画面」。判据与实测依据
+    # 见 gamephase.py 顶部注释；关闭后回退到只靠 ROI 定位分数的旧行为。
+    "phase_gate": {
+        "enabled": True,
+        "min_score": 0.85,
+        "min_size": 140,
+        "max_size": 560,
+        "motion_win": 30,
+        "motion_median_min": 0.12,
+        "size_win": 45,
+        "size_std_max": 8.0,
+        "enter_frames": 30,
+        "exit_frames": 90,
+    },
     "map": {
         "world_size": 15000.0,       # 召唤师峡谷近似边长（游戏单位）
         "flip_y": True,              # 小地图 y 向下，世界坐标 y 向上

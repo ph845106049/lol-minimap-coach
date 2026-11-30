@@ -282,6 +282,10 @@ if user32 is not None:
             self.hint = None
             self.expires_at = 0.0
             self.visible = False
+            self.shown_at = 0.0            # 最近一次 show 的 wall 时刻
+            self.hidden_at = 0.0           # 最近一次到期隐藏（非 show 覆盖）
+            self.show_count = 0
+            self.expire_count = 0          # 因到期而隐藏的次数
             self._proc = _WNDPROC_REF
             hinstance = GetModuleHandleW(None)
             if not _CLASS_REGISTERED:
@@ -326,21 +330,26 @@ if user32 is not None:
             InvalidateRect(self.hwnd, None, True)
             UpdateWindow(self.hwnd)
             self.visible = True
+            self.show_count += 1
+            self.shown_at = time.monotonic()
             self.expires_at = time.monotonic() + self.cfg["duration_ms"] / 1000.0
             self.poll()
 
         def poll(self) -> None:
+            """泵消息 + 到期检查。必须被持续调用（每帧），否则提示永不关闭。"""
             msg = MSG()
             while PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                 TranslateMessage(ctypes.byref(msg))
                 DispatchMessageW(ctypes.byref(msg))
             if self.visible and time.monotonic() >= self.expires_at:
                 self.hide()
+                self.expire_count += 1
 
         def hide(self) -> None:
             if self.hwnd:
                 ShowWindow(self.hwnd, 0)
             self.visible = False
+            self.hidden_at = time.monotonic()
 
         def capture(self) -> Optional[np.ndarray]:
             """用 PrintWindow 捕获真实窗口内容，不是重绘的演示图。"""

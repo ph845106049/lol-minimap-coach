@@ -237,6 +237,14 @@ def cmd_test_hints(args) -> int:
     return run_tests()
 
 
+def cmd_replay(args) -> int:
+    """第四阶段：完整录像连续回放（提示随视频时间轴实时显示/消失）。"""
+    from lolcoach.hints_runner import print_hints_report, run_replay_hints
+    rep = run_replay_hints(args)
+    print_hints_report(rep)
+    return 0
+
+
 def _print_report(rep: dict) -> None:
     roi = rep["roi"]
     lat = rep["latency_ms"]
@@ -346,6 +354,8 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--snap-events", type=int, default=0,
                    help="每种事件最多导出 N 张触发帧截图（验收用）")
     e.add_argument("--no-static", action="store_true", help="关闭静态图标抑制")
+    e.add_argument("--no-phase-gate", action="store_true",
+                   help="关闭「非对局画面对局闸门」（对比实验用）")
     e.add_argument("--emit-suppressed", action="store_true",
                    help="把被冷却压掉的事件也写进 CSV（默认不写，供分析用）")
     e.add_argument("--out", default=None, help="输出目录（默认 out/events）")
@@ -364,6 +374,8 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--stride", type=int, default=1)
     h.add_argument("--snap-events", type=int, default=0)
     h.add_argument("--no-static", action="store_true")
+    h.add_argument("--no-phase-gate", action="store_true",
+                   help="关闭「非对局画面对局闸门」（对比实验用）")
     h.add_argument("--emit-suppressed", action="store_true")
     h.add_argument("--out", default=None, help="输出目录（默认 out/hints/<视频名>）")
     h.add_argument("--no-window", action="store_true",
@@ -386,6 +398,43 @@ def build_parser() -> argparse.ArgumentParser:
 
     th = sub.add_parser("test-hints", help="第三阶段：提示层独立单测")
     th.set_defaults(func=cmd_test_hints)
+
+    tr = sub.add_parser("test-replay", help="第四阶段：对局闸门 / 悬浮窗过期单测")
+    tr.set_defaults(func=lambda a: __import__(
+        "tools.test_replay", fromlist=["main"]).main())
+
+    rp = sub.add_parser("replay",
+                        help="第四阶段：完整录像连续回放（提示随视频时间轴实时显示）")
+    rp.add_argument("--source", required=True, help="录像文件路径")
+    rp.add_argument("--config", default=None)
+    rp.add_argument("--roi", default=None)
+    rp.add_argument("--roi-json", default=None)
+    rp.add_argument("--backend", choices=["ring", "color", "bg", "yolo"], default="bg")
+    rp.add_argument("--start", type=float, default=0.0, help="起始秒")
+    rp.add_argument("--end", type=float, default=0.0, help="结束秒（0=到片尾）")
+    rp.add_argument("--max-frames", type=int, default=0)
+    rp.add_argument("--stride", type=int, default=1)
+    rp.add_argument("--speed", type=float, default=1.0,
+                    help="播放倍速（1.0=按视频时间轴实时；越大越快）")
+    rp.add_argument("--repeat", type=int, default=1, help="循环播放次数（稳定性长跑用）")
+    rp.add_argument("--min-seconds", type=float, default=0.0,
+                    help="至少运行 N 秒（不足则自动重放，0=关闭）")
+    rp.add_argument("--no-window", action="store_true", help="不弹悬浮窗（无头压测）")
+    rp.add_argument("--no-display", action="store_true", help="不打开视频预览窗")
+    rp.add_argument("--max-hints", type=int, default=0)
+    rp.add_argument("--evidence-dir", default=None)
+    rp.add_argument("--overlay-position", default=None,
+                    choices=[None, "top-left", "top-right", "bottom-left",
+                             "bottom-right", "custom"])
+    rp.add_argument("--overlay-opacity", type=float, default=None)
+    rp.add_argument("--overlay-font-size", type=int, default=None)
+    rp.add_argument("--overlay-duration-ms", type=int, default=None)
+    rp.add_argument("--monitor-interval", type=float, default=5.0,
+                    help="资源采样间隔（秒）")
+    rp.add_argument("--evidence-every", type=float, default=0.0,
+                    help="每 N 秒截一张悬浮窗实景（长跑取证，0=关闭）")
+    rp.add_argument("--out", default=None, help="输出目录（默认 out/replay/<视频名>）")
+    rp.set_defaults(func=cmd_replay)
 
     d = sub.add_parser("doctor", help="检查环境 / GPU / 检测吞吐")
     d.set_defaults(func=cmd_doctor)

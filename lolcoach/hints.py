@@ -132,6 +132,12 @@ class HintPolicy:
                 continue
             t_ms = float(ev["t_ms"])
             last = self._last_emit_ms.get(sid)
+            # 时间轴回退（视频循环重放 / 回放重开）时必须清状态：
+            # 否则 t_ms - last 为负，所有事件都会被误判成「在冷却中」。
+            if last is not None and t_ms < last:
+                self._last_emit_ms.pop(sid, None)
+                self._last_move.pop(sid, None)
+                last = None
             if last is not None and t_ms - last < float(self.cfg["cooldown_ms"]):
                 self.stats["filtered_cooldown"] += 1
                 continue
@@ -139,6 +145,11 @@ class HintPolicy:
             out.append(make_hint(ev, move, self.cfg))
             self.stats["shown"] += 1
         return out
+
+    def reset_stream(self) -> None:
+        """时间轴重开（循环回放 / 换视频）时清掉跨段状态，统计量保留。"""
+        self._last_move.clear()
+        self._last_emit_ms.clear()
 
     def summary(self) -> dict:
         raw = self.stats["enemy_vanish_seen"]
