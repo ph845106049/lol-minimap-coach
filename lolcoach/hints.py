@@ -113,8 +113,13 @@ class HintPolicy:
                 # 非 last_seen 是不可显示的硬错误，不做任何兜底猜测。
                 self.stats["filtered_pos_basis"] += 1
                 continue
-            if self.cfg["skip_video_end"] and "video_end" in str(ev.get("note", "")):
-                self.stats["filtered_video_end"] += 1
+            if self.cfg["skip_video_end"] and \
+                    any(k in str(ev.get("note", "")) for k in ("video_end", "phase_exit")):
+                # 片尾 / 退出对局产生的「消失」是画面切走，不是英雄离开。
+                if "phase_exit" in str(ev.get("note", "")):
+                    self.stats["filtered_phase_exit"] += 1
+                else:
+                    self.stats["filtered_video_end"] += 1
                 continue
             if float(ev.get("confidence", 0.0)) < float(self.cfg["min_confidence"]):
                 self.stats["filtered_confidence"] += 1

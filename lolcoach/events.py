@@ -216,8 +216,14 @@ class EventEngine:
             "filtered_short": 0, "filtered_low_conf": 0,
             "filtered_static_slots": 0, "filtered_static_events": 0,
             "suppressed_cooldown": 0, "suppressed_burst": 0,
+            "suppressed_video_end": 0, "suppressed_phase_exit": 0,
+            "retracted_phase_exit": 0,
             "dropped_unseen_after_vanish": 0,
         }
+        # 「可能正在退出对局」观察窗的起点（t_ms）。闸门退出有迟滞，期间画面
+        # 已经切走但 in_game 仍为真，检测中断会在 700ms 后产出伪消失；这里记下
+        # 起点，闸门确认退出时把窗口内的 vanish 全部撤销。
+        self._phase_watch_from: Optional[float] = None
 
     # ------------------------------------------------------------ 工具
     def _ms(self, frame_idx: int) -> float:
@@ -479,15 +485,23 @@ class EventEngine:
                 s.ax, s.ay, s.anchor_frame = s.x, s.y, frame_idx
         return out
 
-    def _on_vanish(self, s: Slot, frame_idx: int, note: str = "") -> List[dict]:
+    def _on_vanish(self, s: Slot, frame_idx: int, note: str = "",
+                   suppress: bool = False) -> List[dict]:
         """判定消失。位置取 last_seen，绝不外推。
 
-        冷却不通过的消失仍然构建出来，但标 `suppressed=True` 且**不进入事件流**
+        ``suppress=True`` 时事件**不进入事件流**，只进旁表：它描述的是「画面切走 /
+        录像结束」造成的检测中断，不是英雄消失，不该被提示层看到。
+
+        冷却不通过的消失同样构建出来，但标 `suppressed=True` 且不进入事件流
         ——它是真实发生过的（CSV 可选输出），只是不该再提醒一次。
         """
         t_ms = self._ms(frame_idx)
         s.state = "lost"
         ev = self._make(VANISH, s, frame_idx, note=note)
+        if suppress:
+            self._hold(ev, note or "phase_exit")
+            s.last_emit_ms[VANISH] = t_ms
+            return []
         if not self._cooldown_ok(s, VANISH, t_ms):
             self.stats["suppressed_cooldown"] += 1
             ev["suppressed"] = True
@@ -498,6 +512,55 @@ class EventEngine:
         self._emit(ev)
         return [ev]
 
+    def _hold(self, ev: dict, reason: str) -> None:
+        """把事件收进旁表（不进事件流），note 追加抑制原因（已含则不重复）。"""
+        ev = dict(ev)
+        ev["suppressed"] = True
+        base = str(ev.get("note") or "")
+        ev["note"] = base if reason in base else (base + "|" if base else "") + reason
+        self._suppressed.append(ev)
+        key = "suppressed_" + reason
+        self.stats[key] = self.stats.get(key, 0) + 1
+
+    # ---------------------------------------------------- 退出对局的观察窗
+    def begin_phase_exit(self, t_ms: float) -> None:
+        """闸门开始怀疑「正在退出对局」时开窗（迟滞期间）。
+
+        窗口内的 vanish 照常进事件流——闸门可能只是短暂静止（误判）。
+        若随后闸门确认退出，调用 :meth:`retract_phase_exit` 一次性撤销；
+        若恢复对局，调用 :meth:`cancel_phase_exit`，事件原样保留。
+        """
+        if self._phase_watch_from is None:
+            self._phase_watch_from = float(t_ms)
+
+    def cancel_phase_exit(self) -> None:
+        """闸门恢复对局：观察窗作废，已发出的事件不再改动。"""
+        self._phase_watch_from = None
+
+    def retract_phase_exit(self, note: str = "phase_exit") -> int:
+        """闸门确认退出：把观察窗内产生的 vanish 撤出事件流，标记后收进旁表。
+
+        返回撤销条数。撤销只针对 vanish —— appear/move 描述的是真实观测，
+        画面切走前它们已经发生过，保留不会产生误导。
+        """
+        if self._phase_watch_from is None:
+            return 0
+        start = self._phase_watch_from
+        keep: List[dict] = []
+        moved: List[dict] = []
+        for e in self._events:
+            if e["type"] == VANISH and float(e["t_ms"]) >= start:
+                moved.append(e)
+            else:
+                keep.append(e)
+        for e in moved:
+            self._hold(e, note)
+        self._events = keep
+        self._phase_watch_from = None
+        if moved:
+            self.stats["retracted_phase_exit"] += len(moved)
+        return len(moved)
+
     def _drop(self, s: Slot, why: str) -> List[dict]:
         s.state = "closed"
         self.stats["filtered_low_conf"] += 1
@@ -505,15 +568,20 @@ class EventEngine:
         return []
 
     # ------------------------------------------------------------ 收尾
-    def flush(self, frame_idx: Optional[int] = None) -> List[dict]:
-        """视频结束时把还活着的 slot 结掉，避免丢尾段事件。"""
+    def flush(self, frame_idx: Optional[int] = None, note: str = "video_end",
+              suppress: bool = False) -> List[dict]:
+        """收尾：把还活着的 slot 结掉。
+
+        ``suppress=True`` 时这些收尾事件不进事件流（录像结束 / 退出对局都不是
+        英雄消失）。默认保留旧行为，由调用方按语义选择。
+        """
         if frame_idx is None:
             frame_idx = max((s.last_seen_frame for s in self.slots.values()), default=0)
         out: List[dict] = []
         for s in list(self.slots.values()):
             if s.state == "active":
                 out.extend(self._on_vanish(s, max(frame_idx, s.last_seen_frame),
-                                           note="video_end"))
+                                           note=note, suppress=suppress))
             elif s.state == "pending":
                 s.state = "closed"
                 self.stats["filtered_short"] += 1
@@ -597,6 +665,10 @@ class EventEngine:
             "filtered_static_events": self.stats["filtered_static_events"],
             "suppressed_cooldown": self.stats["suppressed_cooldown"],
             "suppressed_burst": self.stats["suppressed_burst"],
+            # 片尾 / 退出对局收尾被抑制的伪消失条数（阶段五）
+            "suppressed_video_end": self.stats["suppressed_video_end"],
+            "suppressed_phase_exit": self.stats["suppressed_phase_exit"],
+            "retracted_phase_exit": self.stats["retracted_phase_exit"],
             "conf_mean": round(sum(confs) / len(confs), 3) if confs else 0.0,
             "conf_min": round(min(confs), 3) if confs else 0.0,
             "low_conf_events": sum(1 for c in confs

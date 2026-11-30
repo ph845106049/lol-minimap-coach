@@ -245,6 +245,31 @@ def cmd_replay(args) -> int:
     return 0
 
 
+def cmd_accept_vanish(args) -> int:
+    """第五阶段：消失事件离线验收（支持召唤师峡谷 / 极地大乱斗）。"""
+    from tools.vanish_acceptance import main as run_accept
+    argv = [sys.argv[0]]
+    for key in ("source", "map", "out", "events_json", "config", "backend",
+                "roi", "roi_json", "start", "end", "max_frames"):
+        val = getattr(args, key, None)
+        if val not in (None, "", 0.0, 0):
+            argv += ["--" + key.replace("_", "-"), str(val)]
+    for flag in ("no_static", "no_phase_gate", "check"):
+        if getattr(args, flag, False):
+            argv.append("--" + flag.replace("_", "-"))
+    old = sys.argv
+    try:
+        sys.argv = argv
+        return run_accept()
+    finally:
+        sys.argv = old
+
+
+def cmd_test_audit(args) -> int:
+    from tools.test_audit import main as run_tests
+    return run_tests()
+
+
 def _print_report(rep: dict) -> None:
     roi = rep["roi"]
     lat = rep["latency_ms"]
@@ -445,6 +470,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     t = sub.add_parser("test-events", help="阶段二：事件引擎独立单测（20 用例）")
     t.set_defaults(func=cmd_test_events)
+
+    av = sub.add_parser(
+        "accept-vanish",
+        help="阶段五：消失事件离线验收（召唤师峡谷 / 极地大乱斗）")
+    av.add_argument("--source", default=None, help="录像路径")
+    av.add_argument("--map", default="aram",
+                    help="地图类型：sr（召唤师峡谷）/ aram（极地大乱斗）")
+    av.add_argument("--out", default=None, help="输出目录")
+    av.add_argument("--events-json", default=None, help="复用已有事件报告")
+    av.add_argument("--config", default=None)
+    av.add_argument("--backend", default=None)
+    av.add_argument("--roi", default=None)
+    av.add_argument("--roi-json", default=None)
+    av.add_argument("--start", type=float, default=0.0)
+    av.add_argument("--end", type=float, default=0.0)
+    av.add_argument("--max-frames", type=int, default=0)
+    av.add_argument("--no-static", action="store_true")
+    av.add_argument("--no-phase-gate", action="store_true")
+    av.add_argument("--check", action="store_true", help="只做就绪自检，不跑视频")
+    av.set_defaults(func=cmd_accept_vanish)
+
+    ta = sub.add_parser("test-audit", help="阶段五：消失事件审计脚本回归测试")
+    ta.set_defaults(func=cmd_test_audit)
     return p
 
 

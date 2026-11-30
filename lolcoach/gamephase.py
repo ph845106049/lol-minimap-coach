@@ -24,9 +24,10 @@
    要么纯静止要么整块切换）。
 
 进入需要连续 ``enter_frames`` 帧通过（防单帧抖动误判），退出需要连续
-``exit_frames`` 帧失败（防对局内短暂静止被踢出）。退出时上层应让
-EventEngine 按 video_end 收尾——提示层已有 ``skip_video_end`` 过滤，
-不会产生「切到结算画面」的伪消失提示。
+``exit_frames`` 帧失败（防对局内短暂静止被踢出）。但退出迟滞的这 3 秒里画面
+已经切走、检测已断，700ms 后就会冒出伪消失事件——所以闸门另外暴露
+``exit_pending``：连续失败 ``exit_grace_frames`` 帧就置位，上层据此开观察窗，
+确认退出时把窗口内的 vanish 撤销（``EventEngine.retract_phase_exit``）。
 """
 from __future__ import annotations
 
@@ -49,6 +50,10 @@ DEFAULTS = {
     "size_std_max": 8.0,        # 窗口内尺寸标准差上限
     "enter_frames": 30,         # 连续通过 N 帧才进入对局（1s@30fps）
     "exit_frames": 90,          # 连续 N 帧失败才退出对局（3s@30fps）
+    # 「疑似退出」预警：连续失败超过这个帧数就通知上层开观察窗。
+    # 退出要 90 帧迟滞（防对局内短暂静止被踢出），但结算画面一出现检测就断，
+    # 700ms 后就会产出伪消失——预警窗用来把这几条事件标成可撤销。
+    "exit_grace_frames": 15,    # 0.5s@30fps
 }
 
 
@@ -69,9 +74,20 @@ class GamePhaseGate:
         self._sizes: Deque[int] = deque(maxlen=int(self.cfg["size_win"]))
         self._prev_gray: Optional[np.ndarray] = None
         self.stats = {"frames": 0, "passed": 0, "entered": 0, "exited": 0,
+                      "pending_exit": 0,
                       "reject_fallback": 0, "reject_score": 0,
                       "reject_size": 0, "reject_size_unstable": 0,
                       "reject_motion": 0}
+
+    @property
+    def exit_pending(self) -> bool:
+        """对局中，但已连续失败到「疑似正在退出」（尚未达到 exit_frames）。
+
+        上层据此开观察窗：这段窗口里产生的 vanish 可能是结算画面导致的
+        伪消失，闸门确认退出后需要撤销。
+        """
+        return (bool(self.enabled) and self.in_game and
+                self._fail_streak >= int(self.cfg["exit_grace_frames"]))
 
     # ---------------------------------------------------------- 单帧判据
     def _check(self, frame: np.ndarray, roi: ROI) -> Tuple[bool, str]:
@@ -124,6 +140,8 @@ class GamePhaseGate:
             if self._fail_streak >= int(self.cfg["exit_frames"]):
                 self.in_game = False
                 self.stats["exited"] += 1
+            elif self._fail_streak == int(self.cfg["exit_grace_frames"]):
+                self.stats["pending_exit"] += 1
         return self.in_game
 
     def reset_content(self) -> None:
@@ -137,4 +155,5 @@ class GamePhaseGate:
 
     def summary(self) -> dict:
         return {"enabled": self.enabled, "in_game": self.in_game,
+                "exit_pending": self.exit_pending,
                 **self.stats, "cfg": dict(self.cfg)}

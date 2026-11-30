@@ -362,6 +362,7 @@ def run_replay_hints(args) -> dict:
     lat = {"det": [], "frame": []}
     roi_sizes: List[int] = []
     processed = skipped_phase = 0
+    was_in_game = False
     passes = 0
     ev_dir = Path(args.evidence_dir) if args.evidence_dir else out_root / "evidence"
     ev_dir.mkdir(parents=True, exist_ok=True)
@@ -381,7 +382,7 @@ def run_replay_hints(args) -> dict:
                 passes += 1
                 if passes < repeat or (min_seconds and elapsed < min_seconds):
                     if engine is not None:
-                        engine.flush()
+                        engine.flush(note="video_end", suppress=True)
                         engine.finalize()
                     src.cap.set(cv2.CAP_PROP_POS_FRAMES,
                                 int(start_s * fps) if start_s else 0)
@@ -392,6 +393,7 @@ def run_replay_hints(args) -> dict:
                         if fixed_roi is not None else None
                     idx = int(start_s * fps) - 1
                     t_pass0, idx_pass0 = time.perf_counter(), idx
+                    was_in_game = False
                     continue
                 break
             if t_first_frame is None:
@@ -428,9 +430,23 @@ def run_replay_hints(args) -> dict:
                 else fixed_roi
 
             in_game = gate.update(frame, roi)
+            if in_game and gate.exit_pending:
+                if engine is not None:
+                    engine.begin_phase_exit(idx * 1000.0 / max(1e-6, fps))
+            elif in_game:
+                if engine is not None:
+                    engine.cancel_phase_exit()
+            elif was_in_game:
+                # 确认退出对局：撤销迟滞窗口内的伪消失并收尾，避免把
+                # 「切到结算画面」当成英雄消失推到悬浮窗上。
+                if engine is not None:
+                    engine.retract_phase_exit()
+                    engine.flush(idx, note="phase_exit", suppress=True)
+                was_in_game = False
+            if in_game:
+                was_in_game = True
             if not in_game:
-                # 非对局画面：不喂检测，tracker 靠 gap 自然清空，
-                # 已有 slot 的 vanish 会以 video_end 收尾被提示层过滤
+                # 非对局画面：不喂检测，tracker 靠 gap 自然清空
                 skipped_phase += 1
                 dets = []
             else:

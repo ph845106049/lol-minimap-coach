@@ -286,11 +286,19 @@ def run_events(args, on_events=None, on_tick=None) -> dict:
         crop = roi.crop(frame)
 
         # 非对局画面闸门：选人/大厅/加载/结算时定位器会把别的方形 UI 认成
-        # 小地图（实测 score=1.00），检测结果全是垃圾。闸门关闭期间不喂检测，
-        # 退出对局时按 video_end 收尾，避免「切到结算」被记成英雄消失。
+        # 小地图（实测 score=1.00），检测结果全是垃圾。闸门关闭期间不喂检测。
         in_game = gate.update(frame, roi)
+        if in_game and gate.exit_pending:
+            # 疑似正在退出（结算画面已出现但闸门尚未确认）：开观察窗，
+            # 窗口内若冒出 vanish，等闸门确认后一并撤销。
+            engine.begin_phase_exit(idx * 1000.0 / max(1e-6, src.fps))
+        elif in_game:
+            engine.cancel_phase_exit()
         if was_in_game and not in_game:
-            engine.flush(idx)
+            # 确认退出对局：撤销观察窗内的伪消失，再把残留 slot 以 phase_exit
+            # 收尾（同样不进事件流）——英雄没有消失，是对局结束了。
+            engine.retract_phase_exit()
+            engine.flush(idx, note="phase_exit", suppress=True)
             was_in_game = False
         elif in_game:
             was_in_game = True
@@ -339,7 +347,8 @@ def run_events(args, on_events=None, on_tick=None) -> dict:
 
     print()
     if engine is not None:
-        engine.flush()
+        # 录像结束同样不是英雄消失：收尾事件收进旁表，不污染事件流。
+        engine.flush(note="video_end", suppress=True)
         final = engine.finalize(keep_suppressed=bool(getattr(args, "emit_suppressed", False)))
         events = engine.events()
     else:
