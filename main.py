@@ -1,11 +1,15 @@
-"""LoL 纯视觉 AI 教练 — 阶段一（小地图视觉识别）命令行入口。
+"""LoL 纯视觉小地图文字提示工具 — 命令行入口。
 
 用法:
   python main.py gen-test
   python main.py run --source data/bench.mp4 --gt data/bench_gt.json
   python main.py run --source data/bench.mp4 --gt data/bench_gt.json --no-display --save out/preview.mp4
   python main.py calibrate --source D:/replays/match.mp4
+  python main.py hints --source data/real/clip_a.mp4 --backend bg --start 13 --end 33
   python main.py doctor
+
+边界：只读像素；不读内存、不注入、不模拟键鼠、不控制游戏；
+不做语音 / LLM / 完整英雄知识库；实时对局启用前须确认游戏规则允许。
 """
 from __future__ import annotations
 
@@ -207,6 +211,32 @@ def cmd_test_events(args) -> int:
     return run_tests()
 
 
+def cmd_hints(args) -> int:
+    from lolcoach.compliance import ComplianceError
+    from lolcoach.hints_runner import print_hints_report, run_hints, run_live_hints
+    try:
+        rep = run_live_hints(args) if getattr(args, "live", False) \
+            else run_hints(args)
+    except ComplianceError as exc:
+        print("=" * 66)
+        print(" 已拒绝启动实时对局模式")
+        print("=" * 66)
+        print(str(exc))
+        print("说明：本工具只读像素（录像文件或 GDI 屏幕位图复制），")
+        print("不读游戏内存、不注入、不模拟键鼠、不控制游戏。")
+        print("即便如此，实时对局使用前仍须由你确认游戏规则允许。")
+        print("=" * 66)
+        return 2
+    print_hints_report(rep)
+    return 0
+
+
+def cmd_test_hints(args) -> int:
+    """提示层独立单测（不依赖视频，秒级）。"""
+    from tools.test_hints import main as run_tests
+    return run_tests()
+
+
 def _print_report(rep: dict) -> None:
     roi = rep["roi"]
     lat = rep["latency_ms"]
@@ -320,6 +350,42 @@ def build_parser() -> argparse.ArgumentParser:
                    help="把被冷却压掉的事件也写进 CSV（默认不写，供分析用）")
     e.add_argument("--out", default=None, help="输出目录（默认 out/events）")
     e.set_defaults(func=cmd_events)
+
+    h = sub.add_parser("hints", help="第三阶段：文字提示层（事件 → 保守准入 → 悬浮窗）")
+    h.add_argument("--source", required=True, help="录像文件路径（--live 时忽略）")
+    h.add_argument("--config", default=None, help="JSON 配置覆盖")
+    h.add_argument("--roi", default=None)
+    h.add_argument("--roi-json", default=None)
+    h.add_argument("--backend", choices=["ring", "color", "bg", "yolo"], default="bg",
+                   help="默认 bg（最新背景差分后端）")
+    h.add_argument("--start", type=float, default=0.0)
+    h.add_argument("--end", type=float, default=0.0)
+    h.add_argument("--max-frames", type=int, default=0)
+    h.add_argument("--stride", type=int, default=1)
+    h.add_argument("--snap-events", type=int, default=0)
+    h.add_argument("--no-static", action="store_true")
+    h.add_argument("--emit-suppressed", action="store_true")
+    h.add_argument("--out", default=None, help="输出目录（默认 out/hints/<视频名>）")
+    h.add_argument("--no-window", action="store_true",
+                   help="不弹真实悬浮窗，只产出证据图")
+    h.add_argument("--max-hints", type=int, default=0, help="最多展示 N 条（0=全部）")
+    h.add_argument("--evidence-dir", default=None, help="证据图目录（默认 <out>/evidence）")
+    h.add_argument("--overlay-position", default=None,
+                   choices=[None, "top-left", "top-right", "bottom-left",
+                            "bottom-right", "custom"])
+    h.add_argument("--overlay-opacity", type=float, default=None)
+    h.add_argument("--overlay-font-size", type=int, default=None)
+    h.add_argument("--overlay-duration-ms", type=int, default=None)
+    h.add_argument("--live", action="store_true",
+                   help="实时屏幕模式（默认关闭）。启用前必须确认游戏规则允许")
+    h.add_argument("--confirm-rules-reviewed", action="store_true",
+                   help="声明：我已确认当前游戏规则允许使用纯视觉辅助工具")
+    h.add_argument("--live-fps", type=float, default=10.0)
+    h.add_argument("--live-seconds", type=float, default=0.0, help="0=一直跑到 Ctrl+C")
+    h.set_defaults(func=cmd_hints)
+
+    th = sub.add_parser("test-hints", help="第三阶段：提示层独立单测")
+    th.set_defaults(func=cmd_test_hints)
 
     d = sub.add_parser("doctor", help="检查环境 / GPU / 检测吞吐")
     d.set_defaults(func=cmd_doctor)

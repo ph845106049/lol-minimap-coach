@@ -207,7 +207,13 @@ def _selfcheck(events: List[dict], eng: EventEngine, total_ms: float) -> dict:
 
 # ---------------------------------------------------------------- 主流程
 
-def run_events(args) -> dict:
+def run_events(args, on_events=None, on_tick=None) -> dict:
+    """运行事件管线。
+
+    ``on_events(events, frame, crop, frame_idx)`` 和 ``on_tick(...)`` 是可选的
+    只读观察钩子，供文字悬浮窗复用同一条检测/跟踪/事件链路；钩子不返回值，
+    也无法改变 detector、tracker 或 EventEngine 的状态。
+    """
     cfg = load_config(args.config)
     if getattr(args, "backend", None):
         cfg["detector"]["backend"] = args.backend
@@ -293,6 +299,10 @@ def run_events(args) -> dict:
         t1 = time.perf_counter()
         tracks = tracker.update(dets, idx)
         evs = engine.update(tracks, idx)
+        if on_events is not None and evs:
+            on_events(evs, frame, crop, idx)
+        if on_tick is not None:
+            on_tick(frame, crop, idx)
         t2 = time.perf_counter()
         m_det.add((t1 - t0) * 1000.0)
         m_track.add((t2 - t1) * 1000.0)

@@ -1,7 +1,9 @@
-# LoL 纯视觉 AI 教练 · 阶段一：小地图识别 / 阶段二：事件引擎
+# LoL 纯视觉小地图文字提示工具（阶段一识别 / 阶段二事件 / 阶段三文字提示）
 
-只吃**录像像素**，输出每一帧“敌我英雄在小地图上的坐标 + 稳定 ID”，自带预览窗口和量化指标。
-不读内存、不注入、不模拟键鼠、不调用任何付费 API。
+只吃**像素**（录像文件，或 GDI 屏幕位图复制），在敌方英雄从迷雾里消失时，
+在屏幕角落弹一条中文文字卡片：**最后可见区域、最后可见时刻、可能去向（明确标注"推测"）**。
+不读内存、不注入、不模拟键鼠、不控制游戏、不做语音 / LLM / 英雄知识库、不调付费 API。
+**实时对局启用前须确认游戏规则允许**（代码里有三重闸门，默认锁死）。
 
 ![HUD 预览](docs/hud_preview.png)
 
@@ -25,7 +27,56 @@
 | **事件引擎（阶段二）** | **slot 状态机：出现 / 移动 / 消失事件 + 置信度 + 冷却 + `events.csv`** |
 | **迷雾合规** | **`lost` 状态不更新位置，`vanish` 只带最后可见位置，不做任何外推** |
 
-**明确不做**（留给后续阶段）：语音、LLM、RAG、完整客户端、游戏进程交互。
+**明确不做**：语音、LLM、RAG、完整英雄知识库、游戏进程交互（读内存/注入/模拟输入）。
+
+---
+
+## 4.3 第三阶段：文字提示层（当前形态）
+
+复用 BG 检测 → 跟踪 → 事件引擎（算法零改动），在末端加一个**保守准入的提示层**，
+把"敌方英雄消失"变成一条中文文字卡片，弹在独立的置顶悬浮窗里。
+
+![实际运行](docs/evidence/hint02_desktop.png)
+
+```bat
+:: 离线：录像 → 悬浮窗 + 证据截图（真实运行画面）
+python main.py hints --source data/real/clip_a.mp4 --backend bg --start 13 --end 33
+
+:: 关闭悬浮窗，只要证据图
+python main.py hints --source x.mp4 --no-window
+
+:: 提示窗位置/透明度/字号/时长（也可在 config.hints.overlay 里配）
+python main.py hints --source x.mp4 --overlay-position bottom-right --overlay-opacity 0.7 ^
+    --overlay-font-size 18 --overlay-duration-ms 8000
+
+:: 提示层单测（49 用例，秒级）
+python main.py test-hints
+```
+
+卡片内容（五行，坐标永不出现在文本里）：
+
+```
+敌方英雄消失
+最后可见区域：下路
+最后可见时刻：录像 24.3s
+可能去向（推测）：向东北离开最后可见点
+推测仅供参考，不是迷雾中的当前位置
+```
+
+实测（人机录像 clip_a 13–33s，BG 后端）：敌方消失事件 15 条 → 保守准入后展示 2 条，
+**2/2 人工核对属实**；对比旧 ring 后端，敌方 vanish 误报 **-44.4%**、提示条数 **-71.4%**。
+
+合规边界（写进了代码）：
+
+- 只读像素：输入只能是录像文件或 GDI 屏幕位图复制（`BitBlt`），不打开任何进程；
+- 不模拟键鼠、不注入、不控制游戏；无语音、无 LLM、无英雄知识库、无付费 API；
+- 迷雾合规：提示只带最后可见区域/时刻 + 方向词推测，单测断言文本中无坐标；
+- **实时对局模式默认锁死**：`--live` + `--confirm-rules-reviewed` + 配置
+  `compliance.allow_live_after_rules_check=true` 三者齐备才启动，
+  且启用前须自行确认游戏规则允许。
+
+详见 **[docs/hints_acceptance.md](docs/hints_acceptance.md)**（测试结果与证据截图）与
+**[docs/hints_dev_report.md](docs/hints_dev_report.md)**（设计决策与踩坑）。
 
 ---
 
@@ -325,20 +376,35 @@ v2 的验证分三道闸，缺一不可：
 | `out/events/*_timeline.png` | slot 时间线图 |
 | `out/events/*_snaps/` | 事件触发帧截图 |
 
+阶段三额外产出（`python main.py hints`）：
+
+| 文件 | 内容 |
+| --- | --- |
+| `out/hints/<片名>/hints_report.json` | 准入统计、提示明细、合规声明、证据索引 |
+| `out/hints/<片名>/evidence/hintXX_desktop.png` | 实际运行截图（回放窗口 + 置顶提示窗） |
+| `out/hints/<片名>/evidence/hintXX_window.png` | 真实悬浮窗 PrintWindow 截图 |
+| `out/hints/<片名>/evidence/hintXX_frame.png` | 触发帧 + 卡片合成复核图 |
+| `out/hints/<片名>/evidence/hintXX_minimap_review.png` | 最后可见位置红圈放大核对图 |
+
 ---
 
 ## 8. 目录结构
 
 ```
 lol-minimap-coach/
-├─ main.py                 CLI: gen-test / run / calibrate / doctor / selftest / accept / events
+├─ main.py                 CLI: gen-test / run / calibrate / doctor / selftest / accept / events / hints / test-hints
 ├─ lolcoach/
 │  ├─ capture.py           视频读取、ROI 四边直线定位与裁剪
-│  ├─ detector.py          color 后端（队色分割+轮廓+距离变换）/ ring 后端（霍夫圆+扇区环验证）/ YOLO 接口
+│  ├─ detector.py          color / ring / bg / yolo 检测后端
+│  ├─ bghero.py / bgdet.py / herofeat.py   【bg 后端】静态背景差分 + 线性判别器（帧级 P/R 96.8%）
 │  ├─ accept.py            真实录像验收：稳定性/分布/轨迹/失败帧/多分辨率/人工复核评分
 │  ├─ static_filter.py     可选：静态装饰抑制（默认关闭，收益有限，见验收报告）
 │  ├─ events.py            【阶段二】事件引擎：slot 状态机 / 事件生成 / 静态清理 / CSV
-│  ├─ events_runner.py     【阶段二】离线回放：串起 detector→tracker→engine
+│  ├─ events_runner.py     【阶段二】离线回放：串起 detector→tracker→engine（含只读钩子）
+│  ├─ hints.py             【阶段三】提示策略：保守准入门 + 文案模型（坐标不出文本）
+│  ├─ overlay.py           【阶段三】Win32 悬浮窗（ctypes 零依赖）/ 卡片渲染 / 只读截屏
+│  ├─ compliance.py        【阶段三】实时对局三重合规闸门
+│  ├─ hints_runner.py      【阶段三】离线/实时提示管线 + 证据图生成
 │  ├─ tracker.py           质心跟踪 + 稳定 ID
 │  ├─ hero_id.py           可选：图标模板匹配出英雄名
 │  ├─ metrics.py           延迟统计 + 与 GT 对齐评估
@@ -352,18 +418,24 @@ lol-minimap-coach/
 │  ├─ label_helper.py      把候选裁成放大联系表，人工判定真假（造真值用）
 │  ├─ make_fp_figure.py    生成误报/漏报类型图
 │  ├─ test_events.py       【阶段二】事件引擎独立单测（20 用例，不依赖视频）
-│  └─ event_review.py      【阶段二】事件帧复核联系表（人工抽检用）
+│  ├─ event_review.py      【阶段二】事件帧复核联系表（人工抽检用）
+│  ├─ test_hints.py        【阶段三】提示层独立单测（49 用例，不依赖视频）
+│  └─ hints_acceptance.py  【阶段三】ring vs bg 消失事件对比（只读事件 JSON）
 ├─ config/example.json     配置示例
 ├─ templates/              可选英雄模板（命名规则见其 README）
 ├─ data/                   合成测试录像与标注
 │  └─ real/                真实录像片段 + 人工标注 labels_*.json
 ├─ out/accept/             阶段一真实验收报告与失败案例
 ├─ out/events/             阶段二事件 CSV / 时间线 / 事件截图
+├─ out/hints/              阶段三提示报告 / 证据截图
 └─ docs/
    ├─ real_acceptance.md     阶段一验收报告（指标 / 失败类型 / 问题清单）
    ├─ dev_report.md          阶段一开发报告（代码改动 / 算法决策 / 踩坑记录）
    ├─ events_acceptance.md   阶段二验收报告（事件引擎指标 / 抽检 / 问题清单）
    ├─ events_dev_report.md   阶段二开发报告（slot 状态机 / 踩坑 / 参数表）
+   ├─ hints_acceptance.md    阶段三测试结果（BG 对比 / 准入漏斗 / 合规 / 证据索引）
+   ├─ hints_dev_report.md    阶段三开发报告（复用边界 / 设计决策 / 踩坑）
+   ├─ evidence/              阶段三实际运行截图与核对图
    └─ fp_taxonomy.png      误报/漏报类型图
 ```
 
@@ -384,18 +456,17 @@ lol-minimap-coach/
 
 ---
 
-## 10. 下一步
+## 10. 定位与下一步
 
-阶段二验收的结论是：**事件引擎的机制全部达标，但事件语义正确率只有 0.40，瓶颈在第一阶段的
-检测精确率上**。事件层已经没有任何低垂果实了（三层过滤都做到位，见 §4.2）。
+**项目当前定位：纯视觉小地图文字提示工具**（不再开发完整 AI 教练）。
+提示质量 = 检测质量 × 事件质量 × 准入策略，前两层已有 96.8% 帧级 P/R（BG 后端）
+和保守准入兜底，后续优化按性价比排序：
 
-按性价比排序：
-
-1. **先提第一阶段精确率**——这是唯一能真正解决事件正确率的路径。当前最优选项是单类
-   （英雄图标）YOLOv8n、320 输入、200~300 张标注；纯传统路线的最后手段是英雄头像模板 NCC。
-2. **零成本**：游戏内把小地图尺寸调到最大；采集 1080p 以上原始录屏（不要二次压缩）。
-3. **语音接入前先做区域聚合**：把同区域 3 秒内的多个事件合并成"上路有敌人"，既符合播报
-   的抽象层级，也天然把 246 条/分钟的密度压下来。
-4. **语义化 zone**：当前只给几何名（左上/下路/野区），要变成"敌方下路"需要先做阵营标定
-   （比较两个基地角的队色）。
-5. 语音播报与教练话术（LLM/RAG）——按你的要求，本阶段一律没做。
+1. **提示内容扩展**：重连提醒（"敌人回到下路视野"）、多敌人同区域聚合
+   （"下路有 2 人"）——全部仍来自既有事件流，不需要新算法。
+2. **准入调参界面**：把 `config.hints.policy` 的 7 个闸门做成运行时热调，
+   配合证据图快速迭代误报/漏报的平衡点。
+3. **实时模式打磨**：解决 ROI 定位器在非对局画面上误锁定方形 UI 的问题
+   （阶段二 P2-6），并补充帧率自适应。
+4. **上游检测继续提精确率**：单类 YOLOv8n（英雄图标一类）仍是投入产出比最高的选项。
+5. **不做**：语音播报、LLM 话术、英雄知识库、任何形式的游戏控制——按需求边界永久排除。

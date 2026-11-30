@@ -178,6 +178,36 @@ DEFAULTS: Dict[str, Any] = {
         # 重连信息已记录在 vanish 的 episodes 字段里。
         "emit_reappear": False,
     },
+    # ---------------------------------------------------------------- 文字提示工具
+    # 只消费 events，不修改 detector / tracker / EventEngine。
+    # 实时对局合规闸门：默认拒绝。启用前须自行确认游戏规则允许，
+    # 并与 CLI --live --confirm-rules-reviewed 三者同时满足（见 compliance.py）。
+    "compliance": {
+        "allow_live_after_rules_check": False,
+    },
+    "hints": {
+        "policy": {
+            "enemy_only": True,
+            "min_confidence": 0.55,
+            "min_visible_frames": 8,
+            "min_duration_ms": 800,
+            "require_motion": True,
+            "cooldown_ms": 6000,
+            "skip_video_end": True,
+            "direction_zone_step": 0.18,
+        },
+        "overlay": {
+            "position": "top-right",
+            "x": 40,
+            "y": 40,
+            "margin": 28,
+            "width": 560,
+            "opacity": 0.88,
+            "font_size": 22,
+            "duration_ms": 5000,
+            "font_family": "Microsoft YaHei UI",
+        },
+    },
     "map": {
         "world_size": 15000.0,       # 召唤师峡谷近似边长（游戏单位）
         "flip_y": True,              # 小地图 y 向下，世界坐标 y 向上
