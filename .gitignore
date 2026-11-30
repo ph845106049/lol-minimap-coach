@@ -1,0 +1,23 @@
+# ---- Python ----
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ---- 运行时产物 ----
+out/
+
+# ---- 素材：视频/原始帧不进仓库（体积大），但人工标注与真值 json 要留 ----
+data/*
+!data/*.json
+!data/real/
+data/real/*
+!data/real/*.json
+
+# ---- 编辑器/系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.log

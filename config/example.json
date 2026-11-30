@@ -1,0 +1,40 @@
+{
+  "_comment": "示例：把本文件传给 --config 覆盖默认值。真实录像建议先 python main.py calibrate 标定 ROI。",
+  "roi": {
+    "mode": "auto",
+    "search_min_ratio": 0.15,
+    "search_max_ratio": 0.42
+  },
+  "detector": {
+    "backend": "color",
+    "sat_min": 150,
+    "val_min": 90,
+    "min_area_ratio": 0.0012,
+    "max_area_ratio": 0.02,
+    "min_fill": 0.28,
+    "min_circularity": 0.22,
+    "max_aspect": 2.2,
+    "min_r_ratio": 0.017,
+    "teams": {
+      "enemy": {
+        "enabled": true,
+        "color": [60, 60, 255],
+        "hsv": [[[0, 150, 90], [8, 255, 255]], [[172, 150, 90], [180, 255, 255]]]
+      },
+      "ally": {
+        "enabled": true,
+        "color": [255, 170, 70],
+        "hsv": [[[98, 150, 90], [128, 255, 255]]]
+      }
+    }
+  },
+  "tracker": {
+    "gate_scale": 3.2,
+    "max_age": 12,
+    "smooth": 0.55
+  },
+  "map": {
+    "world_size": 15000.0,
+    "flip_y": true
+  }
+}

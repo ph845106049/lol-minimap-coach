@@ -1,0 +1,9 @@
+# 可选：GPU 后端（只有启用 detector.backend=yolo 时才需要）
+# 默认 color 后端是纯 OpenCV CPU 路径，装不装都不影响主流程。
+#
+# 1) 先装 CUDA 版 PyTorch（RTX 4080 SUPER / Ada 架构，cu124 wheel 可直接用）：
+#    pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# 2) 再装 ultralytics：
+#    pip install -r requirements-gpu.txt
+-r requirements.txt
+ultralytics>=8.2

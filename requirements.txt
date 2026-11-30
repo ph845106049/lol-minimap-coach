@@ -1,0 +1,3 @@
+# 运行必需依赖（CPU 即可跑满 60fps 以上）
+numpy>=1.26
+opencv-python>=4.9

@@ -1,0 +1,13 @@
+# 统一换行：仓库内 LF，Windows 检出 CRLF
+* text=auto
+
+# 二进制，不做换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.mp4 binary
+*.npy binary
+*.npz binary
+*.pt binary
+*.pth binary
