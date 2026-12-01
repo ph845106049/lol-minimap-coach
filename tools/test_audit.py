@@ -23,8 +23,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tools.audit_vanish_v2 import (  # noqa: E402
     EMIT_MS, KIND_PRESENT, KIND_SCAN, SCAN_STEP_MS, SUSTAIN_MS,
-    TOL_RATIO, frame_of, needed_frames, sample_offsets, summarise, verdict_of,
-    wilson,
+    TOL_RATIO, frame_of, merge_summaries, needed_frames, sample_offsets,
+    summarise, verdict_of, wilson,
 )
 
 _fail = 0
@@ -147,6 +147,30 @@ def test_verdict_thresholds():
     eq("EMIT 与 SUSTAIN 配置未漂移", (EMIT_MS, SUSTAIN_MS), (700.0, 2000.0))
 
 
+def test_missing_video_samples():
+    print("\n[3b] 缺帧/截断：未知不等于没有图标")
+    ok = [True] * 9
+    eq("完整 3 秒缺席仍是 TP", verdict_of(ok, [False] * 31)[0], "tp")
+    truncated = [True] + [False] * 5 + [None] + [False] * 24
+    eq("扫描带缺帧不得判 TP", verdict_of(ok, truncated)[0], "invalid_video")
+    tail_unknown = [True] + [False] * 20 + [None] * 10
+    eq("尾部截断不得判 TP", verdict_of(ok, tail_unknown)[0], "invalid_video")
+    unknown_present = [None] + [False] * 8
+    eq("起点带缺帧不得判空地", verdict_of(unknown_present, [False] * 31)[0],
+       "invalid_video")
+    one_known_present = [None] + [False] * 7 + [True]
+    eq("起点带已明确命中时允许继续审计",
+       verdict_of(one_known_present, [False] * 31)[0], "tp")
+    early_return = [True, False, True] + [None] * 28
+    eq("已完整看到 100ms 复现，尾部缺失仍是 FP",
+       verdict_of(ok, early_return)[0], "fp_short")
+    unknown_before_return = [True, None, False, True] + [False] * 27
+    eq("复现前有未知帧，不能声称首次复现时刻",
+       verdict_of(ok, unknown_before_return)[0], "invalid_video")
+    v, _, reappear = verdict_of(ok, tail_unknown)
+    eq("不可判定条目不保留伪复现时刻", (v, reappear), ("invalid_video", None))
+
+
 def test_stats():
     print("\n[4] 汇总与置信区间")
     rows = [{"event_id": i, "verdict": "tp"} for i in range(30)] + \
@@ -160,6 +184,30 @@ def test_stats():
     eq("空样本不除零", (lo2, hi2), (0.0, 0.0))
     sub = summarise(rows, {0})
     eq("按展示集合过滤", sub["n"], 1)
+
+    with_invalid = rows + [{"event_id": 100, "verdict": "invalid_video"}]
+    si = summarise(with_invalid)
+    eq("缺帧条目保留在审计总数", si["total"], 101)
+    eq("缺帧条目不进入精确率分母", si["n"], 100)
+    eq("缺帧不计 TP", si["tp"], 30)
+    eq("缺帧不稀释精确率", si["precision"], 0.3)
+
+    # 两段录像都从 event_id=1 开始编号。旧合计把 ID 做全集后再过滤拼接行，
+    # 会把另一段同号但未展示的事件也纳进来（258/221 的错误来源）。
+    a = [{"event_id": 1, "verdict": "tp"},
+         {"event_id": 2, "verdict": "fp_empty"}]
+    b = [{"event_id": 1, "verdict": "fp_empty"},
+         {"event_id": 2, "verdict": "tp"}]
+    sa, sb = summarise(a, {1}), summarise(b, {2})
+    merged = merge_summaries([sa, sb])
+    eq("跨录像同号 ID 合计展示样本", merged["n"], 2)
+    eq("跨录像同号 ID 合计 TP", merged["tp"], 2)
+    old_global = summarise(a + b, {1, 2})
+    eq("复现旧合计会错误纳入 4 条", old_global["n"], 4)
+    check("新合计不按全局 ID 过滤", merged["n"] != old_global["n"])
+    raw_merged = merge_summaries([summarise(a), summarise(b)])
+    eq("原始事件合计同样按分段求和", raw_merged["total"], 4)
+    eq("原始 TP 合计", raw_merged["tp"], 2)
 
 
 # ---------------------------------------------------------------- 端到端
@@ -244,6 +292,34 @@ def test_end_to_end():
     eq("参考 ROI 取自事件帧", tuple(row["ref_roi"]), (int(w), int(h)))
     check("判定不是空地误检", row["verdict"] != "fp_empty", str(row))
     check("容差在合理区间", 0.02 <= TOL_RATIO <= 0.10, f"{TOL_RATIO:.4f}")
+
+    # 同一事件、同一位置，只把录像裁到 last_seen 帧为止（之后一帧都不剩）。
+    # 旧实现把之后所有读不到的帧写成 False，于是得到 TP；新实现必须明确剔除。
+    # 注意不能裁到 last_seen+3 帧：那条事件的图标其实没动，+100ms 采样仍可读，
+    # 按规则会得到「完整观察到 100ms 复现」的 fp_short——那是合法判定，测不到
+    # 截断路径。
+    trunc = tmp / "truncated.mp4"
+    src = cv2.VideoCapture(str(vid))
+    width = int(src.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(src.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    writer = cv2.VideoWriter(str(trunc), cv2.VideoWriter_fourcc(*"mp4v"),
+                             30.0, (width, height))
+    for _ in range(f + 1):
+        okf, frame = src.read()
+        if not okf:
+            break
+        writer.write(frame)
+    writer.release()
+    src.release()
+    rt = audit(ej, str(trunc))
+    tr = rt["rows"][0]
+    eq("截断录像不能判为正确消失", tr["verdict"], "invalid_video")
+    check("截断条目有缺失采样证据", tr["missing_samples"] > 0, str(tr))
+    st = summarise(rt["rows"])
+    eq("截断条目从精确率分母剔除", st["n"], 0)
+    eq("截断条目仍保留在审计总数", st["total"], 1)
+    eq("截断不再贡献 TP", st["tp"], 0)
+    eq("记录实际解码帧数", rt["video_audit"]["decoded_frames"], f + 1)
 
 
 def test_note_suppression():
@@ -347,9 +423,12 @@ def test_sr_channel():
     check("分区统计非空", len(rep["zones"]) > 0, f"{list(rep['zones'])}")
     eq("原始/展示两套口径都在", set(rep["summary"]), {"raw", "shown"})
     check("产生了敌方消失事件", rep["vanish_total"] > 0, f"{rep['vanish_total']}")
-    check("审计条数与事件数一致",
-          rep["summary"]["raw"]["n"] == rep["vanish_total"],
-          f"{rep['summary']['raw']['n']} vs {rep['vanish_total']}")
+    check("审计总数与事件数一致",
+          rep["summary"]["raw"]["total"] == rep["vanish_total"],
+          f"{rep['summary']['raw']['total']} vs {rep['vanish_total']}")
+    check("可判定数 + 缺帧剔除数 = 审计总数",
+          rep["summary"]["raw"]["n"] + rep["summary"]["raw"]["invalid_video"]
+          == rep["summary"]["raw"]["total"])
     check("片尾收尾事件已被抑制（不进事件流）",
           (rep["engine"].get("suppressed_video_end") or 0) > 0,
           f"{rep['engine']}")
@@ -368,6 +447,7 @@ def main() -> int:
     test_key_collision()
     test_sample_layout()
     test_verdict_thresholds()
+    test_missing_video_samples()
     test_stats()
     if "--no-e2e" not in sys.argv:
         test_end_to_end()

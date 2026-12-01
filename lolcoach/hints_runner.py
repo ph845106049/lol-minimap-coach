@@ -55,6 +55,41 @@ def _seek_frame(path: str, frame_idx: int) -> Optional[np.ndarray]:
         cap.release()
 
 
+class PhaseEventBuffer:
+    """对局退出观察窗内的事件缓冲，防止伪 vanish 先弹到浮层再被撤销。
+
+    闸门只是疑似退出时暂存；恢复对局则按原顺序释放，确认退出则丢弃。
+    这不改检测或事件判定，只把浮层消费推迟到画面状态可信之后。
+    """
+
+    def __init__(self):
+        self._pending: List[dict] = []
+        self.dropped_phase_exit = 0
+        self.released_after_recovery = 0
+
+    def update(self, events: List[dict], in_game: bool,
+               exit_pending: bool) -> List[dict]:
+        if not in_game:
+            self.dropped_phase_exit += len(self._pending)
+            self._pending.clear()
+            return []                     # 非对局画面不消费任何事件
+        if exit_pending:
+            self._pending.extend(events)
+            return []
+        ready = self._pending + list(events)
+        self.released_after_recovery += len(self._pending)
+        self._pending.clear()
+        return ready
+
+    def reset(self) -> None:
+        self._pending.clear()
+
+    def summary(self) -> dict:
+        return {"pending": len(self._pending),
+                "dropped_phase_exit": self.dropped_phase_exit,
+                "released_after_recovery": self.released_after_recovery}
+
+
 # ---------------------------------------------------------------- 离线模式
 
 def run_hints(args) -> dict:
@@ -326,6 +361,7 @@ def run_replay_hints(args) -> dict:
         if sf.get("enabled", True) else None
     gate = GamePhaseGate(cfg)
     policy = HintPolicy(cfg)
+    phase_events = PhaseEventBuffer()
 
     overlay_cfg = dict(cfg["hints"]["overlay"])
     for k, argk in (("position", "overlay_position"),
@@ -363,6 +399,7 @@ def run_replay_hints(args) -> dict:
     roi_sizes: List[int] = []
     processed = skipped_phase = 0
     was_in_game = False
+    phase_exit_overlay_hides = 0
     passes = 0
     ev_dir = Path(args.evidence_dir) if args.evidence_dir else out_root / "evidence"
     ev_dir.mkdir(parents=True, exist_ok=True)
@@ -389,6 +426,7 @@ def run_replay_hints(args) -> dict:
                     gate.reset_content()
                     tracker = CentroidTracker(cfg)
                     policy.reset_stream()   # 视频时间轴归零，冷却/移动记忆必须清
+                    phase_events.reset()
                     engine = EventEngine(cfg, fixed_roi.w, fixed_roi.h, fps) \
                         if fixed_roi is not None else None
                     idx = int(start_s * fps) - 1
@@ -442,6 +480,10 @@ def run_replay_hints(args) -> dict:
                 if engine is not None:
                     engine.retract_phase_exit()
                     engine.flush(idx, note="phase_exit", suppress=True)
+                if win is not None and win.visible:
+                    # 已存在的卡片也不能留到结算画面上。
+                    win.hide()
+                    phase_exit_overlay_hides += 1
                 was_in_game = False
             if in_game:
                 was_in_game = True
@@ -459,6 +501,8 @@ def run_replay_hints(args) -> dict:
 
             tracks = tracker.update(dets, idx)
             evs = engine.update(tracks, idx) if engine is not None else []
+            # 疑似退出期间先不交给提示策略；确认退出会在这里清空，恢复才释放。
+            evs = phase_events.update(evs, in_game, gate.exit_pending)
             for hint in policy.update(evs):
                 if args.max_hints and len(hints_shown) >= int(args.max_hints):
                     break
@@ -516,7 +560,8 @@ def run_replay_hints(args) -> dict:
         cv2.destroyAllWindows()
 
     if engine is not None:
-        engine.flush()
+        # 正常片尾同样不是英雄消失；重复回放分支此前已显式抑制。
+        engine.flush(note="video_end", suppress=True)
         engine.finalize()
 
     def _stats(v):
@@ -546,6 +591,8 @@ def run_replay_hints(args) -> dict:
             "show_count": win.show_count,
             "expire_count": win.expire_count,
             "expiry_violations": expiry_violations,
+            "phase_exit_hides": phase_exit_overlay_hides,
+            "phase_event_buffer": phase_events.summary(),
         } if win is not None else None),
         "latency_ms": {"detect": _stats(lat["det"]),
                        "frame": _stats(lat["frame"])},

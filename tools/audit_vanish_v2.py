@@ -28,11 +28,16 @@ v2 修订（阶段五）
    图标**首次重新出现**的偏移；3 秒内不出现记 ``None``。
 
 ============  ============================================
-tp            3 秒内未再出现 → 持续消失，符合「消失」语义
+tp            完整采样到 3 秒且未再出现 → 持续消失
 fp_short      ≤700ms 就回来 → 事件发出前已复现，纯抖动
 fp_flicker    700~2000ms 回来 → 短闪断，提示无意义
-fp_empty      起点整带无图标 → 位置错，落在空地
+fp_empty      起点整带完整采样且无图标 → 位置错，落在空地
+invalid_video 参考帧/关键采样缺失 → 不可判定，**不计入精确率分母**
 ============  ============================================
+
+缺帧不是「没有图标」。读取失败用 ``None`` 表示未知，只有成功解码并完成检测的
+帧才写入 True/False；尤其录像尾部不足 3 秒时，绝不能把后续 ``None`` 当成持续
+消失而记 TP。
 
 用法::
 
@@ -109,24 +114,50 @@ def needed_frames(last_ms: float, fps: float) -> Dict[Tuple[str, int], int]:
 
 def verdict_of(present_hits: Sequence[Optional[bool]],
                scan_hits: Sequence[Optional[bool]]) -> Tuple[str, int, Optional[float]]:
-    """由采样命中数组给出判定。
+    """由采样命中数组给出判定；``None`` 是未读到，不等于「没有图标」。
 
     ``present_hits`` 长度应等于 PRESENT_BAND[2]，``scan_hits`` 覆盖 0..3000ms。
     返回 (verdict, present_count, reappear_ms)。
+
+    要判 TP，从 last_seen 到 +3s 的扫描带必须完整可读；要判 fp_empty，起点带
+    也必须完整可读。若首次复现前有未知采样，就不能声称它是「首次」复现。
+    已经完整观察到 ≤700ms / ≤2000ms 复现的 FP，不受更晚的尾部截断影响。
     """
-    present = sum(1 for v in present_hits if v)
+    present = sum(1 for v in present_hits if v is True)
+    present_unknown = any(v is None for v in present_hits)
+
     reappear: Optional[float] = None
+    unknown_before_reappear = False
     for k in range(1, len(scan_hits)):      # k=0 就是 last_seen 本身，不算「回来」
-        if scan_hits[k]:
+        value = scan_hits[k]
+        if value is True:
             reappear = k * SCAN_STEP_MS
             break
+        if value is None:
+            unknown_before_reappear = True
+
+    # 起点带至少一次明确命中，已足以证明「不是空地」；但整带无命中时必须
+    # 没有任何未知帧，否则不能把解码失败当成空地。
     if present == 0:
+        if present_unknown:
+            return "invalid_video", present, None
         return "fp_empty", present, reappear
-    if reappear is not None and reappear <= EMIT_MS:
-        return "fp_short", present, reappear
-    if reappear is not None and reappear <= SUSTAIN_MS:
-        return "fp_flicker", present, reappear
-    return "tp", present, reappear
+
+    if reappear is not None and not unknown_before_reappear:
+        if reappear <= EMIT_MS:
+            return "fp_short", present, reappear
+        if reappear <= SUSTAIN_MS:
+            return "fp_flicker", present, reappear
+        # >2s 的复现不影响 TP/FP 分类，但首次复现时刻必须可信。
+        return "tp", present, reappear
+
+    # 没有可信复现：扫描带任何未知都使「持续消失」无法成立，包括录像在
+    # last_seen 后立即截断的情况。reappear 也必须清空，避免报告伪时刻。
+    if unknown_before_reappear or any(v is None for v in scan_hits[1:]):
+        return "invalid_video", present, None
+    if reappear is not None:       # 完整扫描且 >2s 才复现
+        return "tp", present, reappear
+    return "tp", present, None
 
 
 def wilson(k: int, n: int, z: float = 1.96) -> Tuple[float, float]:
@@ -142,12 +173,16 @@ def wilson(k: int, n: int, z: float = 1.96) -> Tuple[float, float]:
 # ------------------------------------------------------------------ 主审计
 
 def _scan(source: str, evs: List[dict], fps: float,
-          cfg: dict) -> Tuple[Dict[Tuple[int, str, int], bool], dict]:
+          cfg: dict) -> Tuple[Dict[Tuple[int, str, int], Optional[bool]], dict]:
     """单次顺序扫描整段录像，只对必要的帧跑检测。
 
     返回 (hit, meta)：
-      hit[(event_idx, kind, k)] = 该采样点圈处是否有敌方图标
+      hit[(event_idx, kind, k)] = True/False（成功检测）或 None（帧未读到）
       meta["ref_wh"][event_idx] = last_seen 帧的 ROI 尺寸（归一化基准）
+      meta["decoded_frames"] / ["read_failed_at"] 记录实际可解码范围
+
+    一旦顺序读取失败就停止，后续目标帧全部保留为未知。不能继续把下一次
+    ``read()`` 当成下一帧，否则缺帧后的帧号会整体错位。
     """
     want: Dict[int, List[Tuple[int, str, int]]] = defaultdict(list)
     ref_frames: Dict[int, int] = {}
@@ -158,16 +193,24 @@ def _scan(source: str, evs: List[dict], fps: float,
             want[fi].append((i, kind, k))
 
     cap = cv2.VideoCapture(source)
+    if not cap.isOpened():
+        cap.release()
+        return {}, {"ref_wh": {i: None for i in ref_frames},
+                    "decoded_frames": 0, "read_failed_at": 0,
+                    "declared_frames": 0, "required_last_frame": max(want, default=0)}
     det = build_detector(cfg)
     max_f = max(want) if want else 0
+    declared = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
     # 帧号 -> 该帧归一化后的敌方检测点；帧号 -> (w,h)
     frame_pts: Dict[int, List[Tuple[float, float]]] = {}
     frame_wh: Dict[int, Tuple[int, int]] = {}
     fi = 0
+    read_failed_at: Optional[int] = None
     while fi <= max_f:
         ok, fr = cap.read()
-        if not ok:
+        if not ok or fr is None:
+            read_failed_at = fi
             break
         todo = want.get(fi)
         fi += 1
@@ -180,24 +223,30 @@ def _scan(source: str, evs: List[dict], fps: float,
                for d in det.detect(roi.crop(fr)) if d.team == "enemy"]
         frame_pts[fi - 1] = pts
         frame_wh[fi - 1] = (int(w), int(h))
+    decoded = fi
     cap.release()
 
-    hit: Dict[Tuple[int, str, int], bool] = {}
+    # 默认全部为 None：缺失键与显式 False 都不能再参与判定。
+    hit: Dict[Tuple[int, str, int], Optional[bool]] = {}
     for i, e in enumerate(evs):
         wh = frame_wh.get(ref_frames[i])
         nf = needed_frames(float(e.get("last_seen_t_ms") or e["t_ms"]), fps)
-        if wh is None:                      # 该帧没读到（截断/seek 失败）
-            for (kind, k), _fi in nf.items():
-                hit[(i, kind, k)] = False
+        for kind, k in nf:
+            hit[(i, kind, k)] = None
+        if wh is None:                      # 参考帧没读到，无法换算事件坐标
             continue
         # 事件坐标用 last_seen 帧的 ROI 尺寸归一化；检测点用各自帧的尺寸归一化
         ex = float(e["x"]) / max(1.0, float(wh[0]))
         ey = float(e["y"]) / max(1.0, float(wh[1]))
-        for (kind, k), fi in nf.items():
-            pts = frame_pts.get(fi) or []
+        for (kind, k), target_fi in nf.items():
+            if target_fi not in frame_pts:
+                continue                  # 保持 None，不写成 False
+            pts = frame_pts[target_fi]
             hit[(i, kind, k)] = any(
                 math.hypot(px - ex, py - ey) <= TOL_RATIO for px, py in pts)
-    return hit, {"ref_wh": {i: frame_wh.get(f) for i, f in ref_frames.items()}}
+    return hit, {"ref_wh": {i: frame_wh.get(f) for i, f in ref_frames.items()},
+                 "decoded_frames": decoded, "read_failed_at": read_failed_at,
+                 "declared_frames": declared, "required_last_frame": max_f}
 
 
 def audit(events_json: Path, source: str) -> dict:
@@ -213,27 +262,36 @@ def audit(events_json: Path, source: str) -> dict:
     hit, meta = _scan(source, evs, fps, cfg)
 
     n_p = PRESENT_BAND[2]
+    n_s = int(SCAN_MS / SCAN_STEP_MS) + 1
     rows = []
-    counts = {"tp": 0, "fp_short": 0, "fp_flicker": 0, "fp_empty": 0}
+    counts = {"tp": 0, "fp_short": 0, "fp_flicker": 0,
+              "fp_empty": 0, "invalid_video": 0}
     for i, e in enumerate(evs):
         present_hits = [hit.get((i, KIND_PRESENT, k)) for k in range(n_p)]
-        scan_hits = [hit.get((i, KIND_SCAN, k))
-                     for k in range(int(SCAN_MS / SCAN_STEP_MS) + 1)]
+        scan_hits = [hit.get((i, KIND_SCAN, k)) for k in range(n_s)]
         v, present, reappear = verdict_of(present_hits, scan_hits)
         counts[v] += 1
+        missing = sum(x is None for x in present_hits) + \
+            sum(x is None for x in scan_hits)
         wh = meta["ref_wh"].get(i)
         rows.append({"event_id": e["event_id"], "slot_id": e["slot_id"],
                      "t_ms": e["t_ms"], "zone": e["zone"],
                      "confidence": round(float(e["confidence"]), 3),
                      "visible_frames": e["visible_frames"], "verdict": v,
                      "present_frames": present, "reappear_ms": reappear,
-                     "note": e.get("note", ""),
-                     "ref_roi": wh})
+                     "missing_samples": missing,
+                     "invalid_reason": "missing_or_truncated_video" if missing else "",
+                     "note": e.get("note", ""), "ref_roi": wh})
+    video_meta = {k: meta[k] for k in
+                  ("decoded_frames", "read_failed_at", "declared_frames",
+                   "required_last_frame")}
     return {"counts": counts, "rows": rows, "events_json": str(events_json),
             "source": source, "fps": fps, "events": len(evs),
+            "video_audit": video_meta,
             "criteria": {"sustain_ms": SUSTAIN_MS, "emit_ms": EMIT_MS,
                          "scan_ms": SCAN_MS, "step_ms": SCAN_STEP_MS,
-                         "tol_norm": round(TOL_RATIO, 4)}}
+                         "tol_norm": round(TOL_RATIO, 4),
+                         "missing_sample": "invalid_video_excluded"}}
 
 
 def displayed_ids(events_json: Path) -> set:
@@ -248,14 +306,35 @@ def displayed_ids(events_json: Path) -> set:
     return {int(h["event_id"]) for h in shown}
 
 
+VERDICT_KEYS = ("tp", "fp_short", "fp_flicker", "fp_empty", "invalid_video")
+
+
 def summarise(rows: List[dict], ids: Optional[set] = None) -> dict:
+    """汇总单个录像；ids 只允许是该录像内的 event_id 集合。
+
+    ``n`` 是可判定样本（精确率分母），``total`` 是进入审计的全部样本；
+    缺帧/截断的 invalid_video 单列且不计入分母。
+    """
     sub = [r for r in rows if ids is None or r["event_id"] in ids]
-    c = {"tp": 0, "fp_short": 0, "fp_flicker": 0, "fp_empty": 0}
+    c = {k: 0 for k in VERDICT_KEYS}
     for r in sub:
         c[r["verdict"]] += 1
-    n = len(sub)
+    total = len(sub)
+    n = total - c["invalid_video"]
     lo, hi = wilson(c["tp"], n)
-    return {"n": n, **c, "precision": round(c["tp"] / n, 4) if n else 0.0,
+    return {"n": n, "total": total, **c,
+            "precision": round(c["tp"] / n, 4) if n else 0.0,
+            "ci95": [round(lo, 4), round(hi, 4)]}
+
+
+def merge_summaries(parts: Sequence[dict]) -> dict:
+    """合计各录像汇总，不合并 event_id，从根本上避免跨录像 ID 冲突。"""
+    total = sum(int(s["total"]) for s in parts)
+    n = sum(int(s["n"]) for s in parts)
+    c = {k: sum(int(s.get(k, 0)) for s in parts) for k in VERDICT_KEYS}
+    lo, hi = wilson(c["tp"], n)
+    return {"n": n, "total": total, **c,
+            "precision": round(c["tp"] / n, 4) if n else 0.0,
             "ci95": [round(lo, 4), round(hi, 4)]}
 
 
@@ -269,8 +348,9 @@ def main() -> int:
     root.mkdir(parents=True, exist_ok=True)
 
     summary = {"runs": {}, "total": {"raw": {}, "shown": {}}}
-    print(f"{'video':10s} {'raw n':>6s} {'TP':>4s} {'empty':>6s} {'short':>6s} "
-          f"{'flick':>6s} {'prec':>7s} | {'shown':>6s} {'TP':>4s} {'prec':>7s}")
+    print(f"{'video':10s} {'raw n':>6s} {'invalid':>7s} {'TP':>4s} {'empty':>6s} "
+          f"{'short':>6s} {'flick':>6s} {'prec':>7s} | "
+          f"{'shown':>6s} {'TP':>4s} {'prec':>7s}")
     for spec in args.runs:
         parts = spec.split("=")
         name, ej, src = parts[0], parts[1], parts[2]
@@ -291,32 +371,28 @@ def main() -> int:
         dis = summarise(r["rows"], shown)
         summary["runs"][name] = {"raw": raw, "shown": dis,
                                  "hints_report_check": r.get("hints_report_check")}
-        print(f"{name:10s} {raw['n']:6d} {raw['tp']:4d} {raw['fp_empty']:6d} "
-              f"{raw['fp_short']:6d} {raw['fp_flicker']:6d} "
-              f"{raw['precision']:7.1%} | {dis['n']:6d} {dis['tp']:4d} "
-              f"{dis['precision']:7.1%}")
+        print(f"{name:10s} {raw['n']:6d} {raw['invalid_video']:7d} {raw['tp']:4d} "
+              f"{raw['fp_empty']:6d} {raw['fp_short']:6d} "
+              f"{raw['fp_flicker']:6d} {raw['precision']:7.1%} | "
+              f"{dis['n']:6d} {dis['tp']:4d} {dis['precision']:7.1%}")
         (root / name / "audit.json").write_text(
             json.dumps({**r, "summary": {"raw": raw, "shown": dis}},
                        ensure_ascii=False, indent=1), encoding="utf-8")
 
-    # 合计（行级合并后重算 Wilson，不能把分段的 CI 拼起来）
-    all_rows, all_ids = [], set()
-    for name in summary["runs"]:
-        d = json.loads((root / name / "audit.json").read_text(encoding="utf-8"))
-        offset = len(all_rows)
-        for row in d["rows"]:
-            all_rows.append(row)
-        ej = d["events_json"]
-        all_ids |= displayed_ids(Path(ej))
-    summary["total"]["raw"] = summarise(all_rows)
-    summary["total"]["shown"] = summarise(all_rows, all_ids)
+    # 合计只能合并各录像的汇总计数。event_id 在每段录像内独立编号，
+    # 旧实现把多段 ID 放进一个全集再过滤拼接行，会跨录像误匹配并重复计数。
+    summary["total"]["raw"] = merge_summaries(
+        [v["raw"] for v in summary["runs"].values()])
+    summary["total"]["shown"] = merge_summaries(
+        [v["shown"] for v in summary["runs"].values()])
     summary["criteria"] = r["criteria"]
     (root / "audit_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     tr, ts = summary["total"]["raw"], summary["total"]["shown"]
-    print(f"{'合计':10s} {tr['n']:6d} {tr['tp']:4d} {tr['fp_empty']:6d} "
-          f"{tr['fp_short']:6d} {tr['fp_flicker']:6d} {tr['precision']:7.1%} | "
-          f"{ts['n']:6d} {ts['tp']:4d} {ts['precision']:7.1%}")
+    print(f"{'合计':10s} {tr['n']:6d} {tr['invalid_video']:7d} {tr['tp']:4d} "
+          f"{tr['fp_empty']:6d} {tr['fp_short']:6d} {tr['fp_flicker']:6d} "
+          f"{tr['precision']:7.1%} | {ts['n']:6d} {ts['tp']:4d} "
+          f"{ts['precision']:7.1%}")
     print(f"raw  CI95 {tr['ci95']}    shown CI95 {ts['ci95']}")
     return 0
 

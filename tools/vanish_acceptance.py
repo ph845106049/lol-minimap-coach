@@ -77,12 +77,11 @@ def _by_zone(rows, ids=None) -> dict:
         groups[r["zone"]].append(r)
     out = {}
     for zone, sub in groups.items():
-        c = {"tp": 0, "fp_short": 0, "fp_flicker": 0, "fp_empty": 0}
-        for r in sub:
-            c[r["verdict"]] += 1
-        out[zone] = {"n": len(sub), **c,
-                     "precision": round(c["tp"] / len(sub), 4) if sub else 0.0}
-    return dict(sorted(out.items(), key=lambda kv: -kv[1]["n"]))
+        s = summarise(sub)
+        out[zone] = {k: s[k] for k in
+                     ("n", "total", "tp", "fp_short", "fp_flicker",
+                      "fp_empty", "invalid_video", "precision")}
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]["total"]))
 
 
 def _markdown(rep: dict) -> str:
@@ -94,20 +93,21 @@ def _markdown(rep: dict) -> str:
          f"- 帧数：{rep['frames']}　时长：{rep['seconds']:.1f}s　后端：{rep['backend']}",
          f"- 敌方 vanish：{rep['vanish_total']} 条，"
          f"{rep['vanish_per_min']:.1f} 次/分钟", "",
-         "## 双口径精确率（持续消失 ≥2s 才算 TP）", "",
-         "| 口径 | 样本 | TP | 空地 | 短复现 | 闪断 | 精确率 | 95% CI |",
-         "|---|---|---|---|---|---|---|---|",
-         f"| 原始事件 | {raw['n']} | {raw['tp']} | {raw['fp_empty']} | "
+         "## 双口径精确率（完整采样且持续消失 ≥2s 才算 TP）", "",
+         "| 口径 | 可判定 | 缺帧剔除 | TP | 空地 | 短复现 | 闪断 | 精确率 | 95% CI |",
+         "|---|---|---|---|---|---|---|---|---|",
+         f"| 原始事件 | {raw['n']} | {raw['invalid_video']} | {raw['tp']} | {raw['fp_empty']} | "
          f"{raw['fp_short']} | {raw['fp_flicker']} | {raw['precision']:.1%} | "
          f"{raw['ci95'][0]:.1%}–{raw['ci95'][1]:.1%} |",
-         f"| 展示提示 | {dis['n']} | {dis['tp']} | {dis['fp_empty']} | "
+         f"| 展示提示 | {dis['n']} | {dis['invalid_video']} | {dis['tp']} | {dis['fp_empty']} | "
          f"{dis['fp_short']} | {dis['fp_flicker']} | {dis['precision']:.1%} | "
          f"{dis['ci95'][0]:.1%}–{dis['ci95'][1]:.1%} |", "",
+         f"缺帧/截断不可判定 {raw['invalid_video']} 条，不计入精确率分母。", "",
          "## 分区统计（原始事件）", "",
-         "| 区域 | 样本 | TP | 空地 | 精确率 |", "|---|---|---|---|---|"]
+         "| 区域 | 可判定 | 缺帧剔除 | TP | 空地 | 精确率 |", "|---|---|---|---|---|---|"]
     for zone, z in rep["zones"].items():
-        L.append(f"| {zone} | {z['n']} | {z['tp']} | {z['fp_empty']} | "
-                 f"{z['precision']:.1%} |")
+        L.append(f"| {zone} | {z['n']} | {z['invalid_video']} | {z['tp']} | "
+                 f"{z['fp_empty']} | {z['precision']:.1%} |")
     if rep["warnings"]:
         L += ["", "## 提醒", ""] + [f"- {w}" for w in rep["warnings"]]
     return "\n".join(L) + "\n"
@@ -225,6 +225,7 @@ def main() -> int:
         "vanish_total": vanishes,
         "vanish_per_min": round(vanishes / max(1e-6, seconds) * 60.0, 2),
         "summary": {"raw": raw, "shown": dis},
+        "video_audit": r["video_audit"],
         "zones": _by_zone(rows),
         "zones_shown": _by_zone(rows, shown),
         "warnings": warn_if_suspicious(prof, vanishes, seconds),
@@ -243,10 +244,12 @@ def main() -> int:
     print(f" {prof['name']} · {Path(src).name}  {seconds:.1f}s  "
           f"敌方 vanish {vanishes}（{report['vanish_per_min']}/分钟）")
     print("=" * 68)
-    print(f" 原始事件   n={raw['n']:3d}  TP={raw['tp']:3d}  空地={raw['fp_empty']:3d} "
+    print(f" 原始事件   可判定={raw['n']:3d}  缺帧剔除={raw['invalid_video']:3d}  "
+          f"TP={raw['tp']:3d}  空地={raw['fp_empty']:3d} "
           f"短复现={raw['fp_short']:3d}  闪断={raw['fp_flicker']:3d}  "
           f"精确率={raw['precision']:.1%}")
-    print(f" 展示提示   n={dis['n']:3d}  TP={dis['tp']:3d}  精确率={dis['precision']:.1%}")
+    print(f" 展示提示   可判定={dis['n']:3d}  缺帧剔除={dis['invalid_video']:3d}  "
+          f"TP={dis['tp']:3d}  精确率={dis['precision']:.1%}")
     for w in report["warnings"]:
         print(f" 提醒：{w}")
     print(f" 报告：{out_dir / 'report.md'}")

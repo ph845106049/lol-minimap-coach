@@ -174,9 +174,118 @@ def test_overlay_expiry() -> None:
         w.close()
 
 
+# ---------------------------------------------------------------- 退出对局浮层误提示（阶段五）
+def test_phase_exit_overlay_buffer() -> None:
+    """观察窗内的事件必须先暂存、不得弹上浮层；确认退出丢弃，恢复才释放。
+
+    原 bug：闸门 exit_pending 期间 EventEngine 照常产出 vanish，HintPolicy
+    立即弹卡；确认退出后 retract_phase_exit 能撤出事件流，却收不回已经
+    显示的卡片——伪提示停留在结算画面上。修复是把浮层消费推迟到画面
+    状态可信之后（PhaseEventBuffer）。本用例锁死这一行为。
+    """
+    print("浮层误提示 · 退出观察窗缓冲（阶段五回归）")
+    from lolcoach.hints_runner import PhaseEventBuffer
+
+    ev = lambda i: {"event_id": i, "type": "vanish", "team": "enemy"}
+
+    # ---- 1) 缓冲器纯语义：暂存 / 按序释放 / 丢弃 / 复位
+    buf = PhaseEventBuffer()
+    check("对局中事件立即放行", buf.update([ev(1)], True, False) == [ev(1)])
+    check("观察窗内事件不上屏（暂存）", buf.update([ev(2)], True, True) == [])
+    check("暂存区计 1 条", buf.summary()["pending"] == 1)
+    check("观察窗内第二条继续暂存", buf.update([ev(3)], True, True) == [])
+    rel = buf.update([ev(4)], True, False)
+    check("闸门恢复后按原顺序释放", [e["event_id"] for e in rel] == [2, 3, 4])
+    check("释放计数只记暂存部分", buf.summary()["released_after_recovery"] == 2)
+    buf.update([ev(5)], True, True)
+    check("确认退出丢弃暂存、不上屏", buf.update([], False, False) == [])
+    check("丢弃计数 1 条", buf.summary()["dropped_phase_exit"] == 1)
+    buf.update([ev(6)], True, True)
+    buf.reset()
+    check("循环重放复位清空暂存", buf.summary()["pending"] == 0)
+    check("非对局画面不消费任何事件", buf.update([ev(7)], False, False) == [])
+
+    # ---- 2) 集成场景：真实闸门 + 缓冲 + 记录型浮层，复刻回放主循环分支
+    class RecWin:
+        def __init__(self):
+            self.shown: list[int] = []
+            self.hides = 0
+            self.visible = False
+
+        def show(self, h):
+            self.shown.append(h["event_id"])
+            self.visible = True
+
+        def hide(self):
+            if self.visible:
+                self.hides += 1
+            self.visible = False
+
+    # motion_win 调小是为了让静止画面尽快翻转 motion 中位数（默认 30 帧的
+    # 窗口要十几帧才把对局期的运动值排空，测试节奏会拖得很长）。
+    base = {"enabled": True, "enter_frames": 5, "exit_grace_frames": 3,
+            "motion_win": 8}
+    roi = ROI(23, 1080 - 360 - 42, 360, 360, 0.95, "auto-bl")
+
+    def run_loop(script: dict[int, list[dict]], static_from: int,
+                 recover_at: int | None, n: int, exit_frames: int):
+        """复刻 run_replay_hints 的分支顺序（引擎部分用脚本事件代替）。"""
+        gate = GamePhaseGate({"phase_gate": {**base, "exit_frames": exit_frames}})
+        buf2 = PhaseEventBuffer()
+        win = RecWin()
+        bug_would_show: list[int] = []   # 无缓冲时会上屏的观察窗事件（旧 bug）
+        was_in_game = False
+        for i in range(n):
+            moving = i < static_from or (recover_at is not None and i >= recover_at)
+            fr = full_frame(minimap_frame(i * 3 if moving else 0,
+                                          moving=moving))
+            in_game = gate.update(fr, roi)
+            if (not in_game) and was_in_game:           # 确认退出
+                if win.visible:
+                    win.hide()
+                was_in_game = False
+            if in_game:
+                was_in_game = True
+            evs = script.get(i, [])
+            if gate.exit_pending:
+                bug_would_show += [e["event_id"] for e in evs]
+            evs = buf2.update(evs, in_game, gate.exit_pending)
+            for h in evs:
+                win.show(h)
+        return gate, buf2, win, bug_would_show
+
+    # 场景 A：确认真退出。对局中一条真事件（id=1），观察窗内两条伪消失
+    # （id=2/3，画面已切到静止的结算页、检测中断所致）。
+    # 节奏：静止从 60 开始，motion 窗口排空后 64 起连续失败，66 置观察窗，
+    # 71 达 exit_frames 确认退出。
+    script_a = {6: [ev(1)], 67: [ev(2)], 68: [ev(3)]}
+    gate, buf_a, win_a, bug = run_loop(script_a, static_from=60,
+                                       recover_at=None, n=75, exit_frames=8)
+    check("场景A：观察窗确实出现过（伪消失产生于窗内）", bug == [2, 3],
+          f"bug_would_show={bug}")
+    check("场景A：伪消失从未上屏（回归核心）", win_a.shown == [1],
+          f"shown={win_a.shown}")
+    check("场景A：暂存被丢弃 2 条", buf_a.summary()["dropped_phase_exit"] == 2)
+    check("场景A：确认退出时残留卡片被主动隐藏", win_a.hides == 1,
+          f"hides={win_a.hides}")
+    check("场景A：闸门最终确认退出", gate.in_game is False)
+
+    # 场景 B：疑似退出后恢复（对局内短暂静止）。观察窗内的事件是真事件，
+    # 恢复后必须按序补发，不能丢。静止从 10 开始，14 起失败、16 置观察窗，
+    # 19 画面恢复运动，22 中位数翻回通过（exit_frames=12 保证不误退）。
+    script_b = {5: [ev(10)], 17: [ev(11)], 18: [ev(12)]}
+    gate_b, buf_b, win_b, _ = run_loop(script_b, static_from=10,
+                                       recover_at=19, n=30, exit_frames=12)
+    check("场景B：闸门未退出（恢复成功）", gate_b.in_game is True)
+    check("场景B：窗内事件恢复后按序补发", win_b.shown == [10, 11, 12],
+          f"shown={win_b.shown}")
+    check("场景B：释放计数 2 条", buf_b.summary()["released_after_recovery"] == 2)
+    check("场景B：无误隐藏", win_b.hides == 0)
+
+
 def main() -> int:
     print("=" * 62)
-    print(" 第四阶段单测：对局闸门 / 悬浮窗过期")
+    print(" 第四阶段单测：对局闸门 / 悬浮窗过期 / 退出浮层误提示")
     print("=" * 62)
     test_gate_accepts_game()
     test_gate_rejects_fallback()
@@ -186,6 +295,7 @@ def main() -> int:
     test_gate_disabled_passthrough()
     test_gate_size_bounds()
     test_overlay_expiry()
+    test_phase_exit_overlay_buffer()
     print("-" * 62)
     print(f" 通过 {PASS} / {PASS + FAIL}")
     if FAILED:
