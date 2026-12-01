@@ -123,6 +123,8 @@ DEFAULTS: Dict[str, Any] = {
             "rim_lo": 0.80,           # 环带采样半径容差（相对霍夫半径）
             "rim_hi": 1.16,
             "rim_steps": 6,
+            "recenter_radius": 1.5,   # 质心重定位邻域半径（相对霍夫半径），修正霍夫圆心偏移
+            "recenter_min_px": 6,     # 邻域内主导队色像素下限，低于此值不重定位
             "nms_dist_ratio": 0.95,   # 同图标去重（按较大半径归一）
         },
         # 双后端融合（阶段六）：逐帧 ring + bg 并集 + 一致性复核 + 加权去重。
@@ -153,7 +155,9 @@ DEFAULTS: Dict[str, Any] = {
     },
     "tracker": {
         "gate_scale": 3.2,           # 关联门限 = gate_scale * 图标半径
-        "max_age": 12,               # 最多容忍丢失帧数，用于维持 ID
+        "max_age": 45,               # 最多容忍丢失帧数，用于维持 ID
+        # 阶段七：12→45。ring 后端在真实录像上对同一图标有单帧丢检抖动
+        # （描边瞬时断裂），max_age 太小会频繁碎轨迹、触发 vanish 误报。
         "smooth": 0.55,              # 位置平滑系数
     },
     # ---------------------------------------------------------------- 第二阶段
@@ -166,9 +170,11 @@ DEFAULTS: Dict[str, Any] = {
         "appear_min_visible_frames": 5,
         "appear_min_duration_ms": 300,
         # 消失判定：连续不可见超过此值才算消失。
-        # 必须明显大于 tracker.max_age 对应的时长（12 帧 ≈ 400ms），
+        # 必须明显大于 tracker.max_age 对应的时长（45 帧 ≈ 1500ms），
         # 否则会把「短暂识别丢失」误报成消失。
-        "vanish_gap_ms": 700,
+        # 阶段七实测（峡谷录像 sr_normal_02）：700→2000 后 shown 精确率
+        # 33%→62.5%，fp_short 从 8 降到 2；再高会牺牲真实消失召回。
+        "vanish_gap_ms": 2000,
         # 重连：消失后此时间内、此距离内重新出现，视为同一英雄，不再发 appear。
         # 这是「过滤重复事件」的核心机制。
         "reacquire_gap_ms": 3000,

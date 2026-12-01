@@ -234,6 +234,9 @@ class RingDetector:
         self.rim_lo = float(rp.get("rim_lo", 0.80))
         self.rim_hi = float(rp.get("rim_hi", 1.16))
         self.rim_steps = int(rp.get("rim_steps", 6))
+        # 质心重定位：修正霍夫圆心偏移（见 _recenter）
+        self.recenter_radius = float(rp.get("recenter_radius", 1.5))
+        self.recenter_min_px = int(rp.get("recenter_min_px", 6))
         self.last_masks: Dict[str, np.ndarray] = {}
         self.last_stats: List[dict] = []
         self._ang = np.linspace(0, 2 * np.pi, self.sector_num * 4, endpoint=False)
@@ -281,6 +284,50 @@ class RingDetector:
         hit = ok.sum(axis=1).astype(np.float32)
         out = np.where(cnt >= n * 0.35, hit / np.maximum(cnt, 1), 0.0)
         return out
+
+    def _recenter(self, cx: np.ndarray, cy: np.ndarray, rr: np.ndarray,
+                  cid: np.ndarray, w: int, h: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """用候选圆邻域内的主导队色像素质心修正霍夫圆心（位置偏差修复）。
+
+        霍夫圆对纯色头像会把圆心定在头像内部偏一侧，环带采样随之偏出真实
+        描边。这里对每个候选圆，在其 r*recenter_radius 邻域内统计队色像素，
+        若某队像素足够多则把圆心移到该队质心，并用质心到最远队色像素的距离
+        夹逼半径（不放大，只收紧霍夫偏小的 r）。
+
+        返回重定位后的 (cx, cy, rr)。不改变候选数量，只纠偏坐标。
+        """
+        out_cx = cx.astype(np.float64).copy()
+        out_cy = cy.astype(np.float64).copy()
+        out_rr = rr.astype(np.float64).copy()
+        for k in range(cx.size):
+            r = rr[k]
+            rad = max(3.0, self.recenter_radius * float(r))
+            x0 = int(max(0, cx[k] - rad)); x1 = int(min(w, cx[k] + rad + 1))
+            y0 = int(max(0, cy[k] - rad)); y1 = int(min(h, cy[k] + rad + 1))
+            if x1 - x0 < 3 or y1 - y0 < 3:
+                continue
+            sub = cid[y0:y1, x0:x1]
+            if sub.max() == 0:
+                continue
+            # 主导队色：邻域内像素数最多的队
+            counts = np.bincount(sub.ravel(), minlength=1)
+            if counts.size < 2 or counts[1:].max() < self.recenter_min_px:
+                continue
+            dom = int(counts[1:].argmax()) + 1
+            my, mx = np.where(sub == dom)
+            if my.size < self.recenter_min_px:
+                continue
+            gx = x0 + mx.mean(); gy = y0 + my.mean()
+            # 半径夹逼：质心到最远队色像素（限 r*1.6 内，排除相邻图标离群点）
+            dist = np.hypot(mx - (gx - x0), my - (gy - y0))
+            far = dist[dist <= float(r) * 1.6]
+            r_new = float(far.max()) if far.size else float(r)
+            # 质心偏移过大的（> r）视为霍夫错抓了别的结构，不重定位
+            if np.hypot(gx - cx[k], gy - cy[k]) > float(r) * 1.2:
+                continue
+            out_cx[k] = gx; out_cy[k] = gy
+            out_rr[k] = min(float(r) * 1.25, max(float(r) * 0.75, r_new))
+        return out_cx, out_cy, out_rr
 
     def _hue_vote(self, hsv: np.ndarray, x: int, y: int, r: int) -> Tuple[str, float]:
         """兜底队别判定：环形区域内高饱和像素的色相投票（红系 -> enemy）。"""
@@ -344,6 +391,13 @@ class RingDetector:
         if cx.size == 0:
             self.last_stats = []
             return []
+
+        # ---- 队色质心重定位：修正霍夫圆心的系统性偏移。
+        # 霍夫圆（HOUGH_GRADIENT）对纯色头像会把圆心定在头像内部偏一侧
+        # （实测峡谷录像偏 5-6px），环带采样因此偏出真实描边，sectors 掉到
+        # 0-3 导致单帧丢检、反复触发 vanish 误报。这里用候选圆邻域内的
+        # 主导队色像素质心重定圆心，采样前先纠偏。
+        cx, cy, rr = self._recenter(cx, cy, rr, cid, w, h)
 
         # ---- 环带采样（一次索引拿到所有候选 × 所有半径 × 所有角度）
         xs = np.clip((cx[:, None, None] + rr[:, None, None] * self._k2 * self._cos).astype(np.int32),
