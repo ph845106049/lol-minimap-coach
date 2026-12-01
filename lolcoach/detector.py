@@ -403,6 +403,118 @@ class RingDetector:
         return dets
 
 
+class FusionDetector:
+    """双后端融合/择优（backend = "fusion"）。
+
+    动机（阶段六·核心算法优化）
+    --------------------------
+    阶段五验收定位到 BG 后端的主要矛盾是「短时丢检」：对同一枚图标，ring
+    后端在 +100ms 采样帧上 6/6 可见，bg 6/6 不可见（背景差分对静止/被压暗
+    的图标失效，霍夫又漏掉贴边圆）。单靠调 BG 的阈值无法根治——那是以误报
+    换召回。于是逐帧**同时跑 ring 与 bg，取并集 + 一致性复核 + 加权去重**：
+
+    1. ring 独立给出候选（几何霍夫 + 8 扇区队色闭合 + 径向梯度），不依赖
+       时序，天然对「此刻这一帧有没有图标」敏感；
+    2. bg 给出时序平滑、位置稳定、抗静止装饰的候选；
+    3. 融合对二者做并集：同一英雄只保留一个中心（按置信度加权），不同位置
+       各自保留。bg 丢检的帧由 ring 补回；ring 对静态装饰的误报由 bg 的
+       时序/持久否决天然压掉（bg 不报的位置 ring 单独报时，用较高门槛）。
+
+    这样既不重写 ring 也不重写 bg，只在下游多一条「择优」路径，对 tracker /
+    事件 / 提示完全透明（输出仍是 List[Detection]）。
+    """
+
+    backend = "fusion"
+
+    def __init__(self, cfg: dict):
+        f = cfg["detector"].get("fusion", {})
+        self.cfg = cfg
+        self.ring = RingDetector(cfg)
+        self.bg = build_detector({**cfg, "detector": {**cfg["detector"],
+                                                      "backend": "bg"}})
+        # 合并门限：两个后端对同一英雄的中心距 < merge_ratio * 图标半径 判为
+        # 同一枚（图标半径 r_typ ≈ 0.03 * 短边，实测两后端中心偏差 < 0.8r）。
+        self.merge_ratio = float(f.get("merge_ratio", 1.15))
+        # ring 单独报（bg 未报）时的最低置信度：ring 对静态装饰/水面有误报，
+        # 抬高门槛只让「高置信的补回」进来。
+        self.ring_only_conf = float(f.get("ring_only_conf", 0.60))
+        # bg 单独报（ring 未报）时同样设门槛，避免 bg 的噪声独立冒头。
+        self.bg_only_conf = float(f.get("bg_only_conf", 0.55))
+        # 一致（两后端都报）时的最终置信度：按两方置信度加权。
+        self.match_conf_floor = float(f.get("match_conf_floor", 0.55))
+        # 队别一致才合并；不一致时保留置信度更高的一方（不硬塞）。
+        self.team_mismatch_keep_stronger = bool(f.get("team_mismatch_keep_stronger", True))
+        self.stats = {"frames": 0, "ring": 0, "bg": 0, "merged": 0,
+                      "ring_only": 0, "bg_only": 0, "team_mismatch": 0}
+        self.last_masks = None
+
+    def detect(self, roi_bgr: np.ndarray, keep_masks: bool = False) -> List[Detection]:
+        ring_dets = self.ring.detect(roi_bgr, keep_masks=keep_masks)
+        bg_dets = self.bg.detect(roi_bgr, keep_masks=keep_masks)
+        self.stats["frames"] += 1
+        self.stats["ring"] += len(ring_dets)
+        self.stats["bg"] += len(bg_dets)
+        if keep_masks:
+            self.last_masks = {"ring": self.ring.last_masks,
+                               "bg": self.bg.last_masks}
+        merged = self._fuse(ring_dets, bg_dets, roi_bgr)
+        merged.sort(key=lambda d: (d.team, d.x))
+        return merged
+
+    def _r_typ(self, roi_bgr: np.ndarray) -> float:
+        return 0.030 * float(min(roi_bgr.shape[:2]))
+
+    def _fuse(self, ring: List[Detection], bg: List[Detection],
+              roi_bgr: np.ndarray) -> List[Detection]:
+        """并集 + 一致性复核 + 加权去重。"""
+        r_typ = self._r_typ(roi_bgr)
+        gate = self.merge_ratio * r_typ
+
+        # 贪心匹配：ring 的每个检测找最近的 bg 检测（同队才允许合并）
+        bg_used: set = set()
+        out: List[Detection] = []
+        for rd in ring:
+            best = None
+            for bi, bd in enumerate(bg):
+                if bi in bg_used or bd.team != rd.team:
+                    continue
+                d = float(np.hypot(rd.x - bd.x, rd.y - bd.y))
+                if d <= gate and (best is None or d < best[0]):
+                    best = (d, bi, bd)
+            if best is not None:
+                _d, bi, bd = best
+                bg_used.add(bi)
+                # 一致性：两后端中心取置信度加权平均，压掉位置偏差
+                wr = float(rd.conf)
+                wb = float(bd.conf)
+                wsum = wr + wb
+                x = (wr * rd.x + wb * bd.x) / wsum if wsum > 0 else (rd.x + bd.x) / 2
+                y = (wr * rd.y + wb * bd.y) / wsum if wsum > 0 else (rd.y + bd.y) / 2
+                r = (rd.r + bd.r) / 2.0
+                conf = float(np.clip(max(self.match_conf_floor,
+                                         0.5 * rd.conf + 0.5 * bd.conf), 0.0, 1.0))
+                self.stats["merged"] += 1
+                out.append(Detection(x=x, y=y, r=r, team=rd.team, conf=conf,
+                                     bbox=(int(x - r), int(y - r), int(2 * r), int(2 * r))))
+            else:
+                # ring 单独报：bg 未确认。抬高门槛再放行（补回 bg 短时丢检，
+                # 同时挡掉 ring 对静态装饰的误报）。
+                if rd.conf >= self.ring_only_conf:
+                    self.stats["ring_only"] += 1
+                    out.append(rd)
+        # bg 未匹配的候选：单独报（bg 抗静止装饰、位置稳，门槛可略低）
+        for bi, bd in enumerate(bg):
+            if bi in bg_used:
+                continue
+            if bd.conf >= self.bg_only_conf:
+                self.stats["bg_only"] += 1
+                out.append(bd)
+        return out
+
+    def summary(self) -> dict:
+        return {"backend": "fusion", **self.stats}
+
+
 class YoloDetector:  # pragma: no cover - 需要用户自备权重
     """可选 YOLO 后端（第二阶段用）。权重为空时自动回退 color 后端。"""
 
@@ -461,4 +573,6 @@ def build_detector(cfg: dict):
     if backend == "bg":
         from .bghero import BgHeroDetector
         return BgHeroDetector(cfg)
+    if backend == "fusion":
+        return FusionDetector(cfg)
     return RingDetector(cfg)

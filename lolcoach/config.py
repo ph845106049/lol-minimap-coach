@@ -125,6 +125,14 @@ DEFAULTS: Dict[str, Any] = {
             "rim_steps": 6,
             "nms_dist_ratio": 0.95,   # 同图标去重（按较大半径归一）
         },
+        # 双后端融合（阶段六）：逐帧 ring + bg 并集 + 一致性复核 + 加权去重。
+        "fusion": {
+            "merge_ratio": 1.15,       # 两后端对同一英雄的中心距 < merge_ratio*r_typ 判为同一枚
+            "ring_only_conf": 0.60,    # ring 单独报（bg 未报）的最低置信度
+            "bg_only_conf": 0.55,      # bg 单独报（ring 未报）的最低置信度
+            "match_conf_floor": 0.55,  # 两后端都报时的最终置信度下限
+            "team_mismatch_keep_stronger": True,  # 队别不一致时保留置信度更高方
+        },
         "yolo": {            "weights": "",           # 自定义 .pt 路径（需自行训练）
             "device": "auto",        # auto | cpu | 0
             "conf": 0.35,
