@@ -14,11 +14,14 @@ data/*
 !data/real/
 data/real/*
 !data/real/*.json
-# 回归数据集：标注 JSON 与说明文档要提交，视频/帧仍排除
+# 回归数据集：标注 JSON 与说明文档要提交，视频/帧仍排除。
+# 只排除具体的大文件类型（视频/图片），不排除目录本身，JSON/MD 自然保留。
 !data/regression/
-data/regression/*
-!data/regression/**/*.json
-!data/regression/**/*.md
+data/regression/**/*.mp4
+data/regression/**/*.png
+data/regression/**/*.jpg
+data/regression/**/*.jpeg
+data/regression/**/*.csv
 
 # ---- 编辑器/系统 ----
 .vscode/

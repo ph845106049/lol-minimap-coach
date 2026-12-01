@@ -1,0 +1,82 @@
+{
+  "schema_version": "1.0",
+  "role": "eval",
+  "purpose": "疑难样本 + 随机抽样人工复核清单",
+  "hard_samples": [
+    {
+      "event_id": 7,
+      "frame": 1058,
+      "zone": "下路",
+      "reason": "疑似描边断裂误报，需人工确认英雄是否仍在"
+    },
+    {
+      "event_id": 8,
+      "frame": 1112,
+      "zone": "下路",
+      "reason": "疑似描边断裂误报，需人工确认英雄是否仍在"
+    },
+    {
+      "event_id": 9,
+      "frame": 1204,
+      "zone": "上路",
+      "reason": "疑似描边断裂误报，需人工确认英雄是否仍在"
+    },
+    {
+      "event_id": 10,
+      "frame": 1315,
+      "zone": "中路",
+      "reason": "疑似描边断裂误报，需人工确认英雄是否仍在"
+    },
+    {
+      "event_id": 11,
+      "frame": 1333,
+      "zone": "中路",
+      "reason": "疑似描边断裂误报，需人工确认英雄是否仍在"
+    },
+    {
+      "event_id": 12,
+      "frame": 1361,
+      "zone": "下路",
+      "reason": "疑似描边断裂误报，需人工确认英雄是否仍在"
+    },
+    {
+      "event_id": 13,
+      "frame": 1485,
+      "zone": "下路",
+      "reason": "疑似描边断裂误报，需人工确认英雄是否仍在"
+    },
+    {
+      "event_id": 15,
+      "frame": 1565,
+      "zone": "下路",
+      "reason": "疑似描边断裂误报，需人工确认英雄是否仍在"
+    },
+    {
+      "event_id": 16,
+      "frame": 1592,
+      "zone": "中路",
+      "reason": "疑似描边断裂误报，需人工确认英雄是否仍在"
+    }
+  ],
+  "random_sample": [
+    {
+      "event_id": 3,
+      "frame": 749,
+      "zone": "下路",
+      "reason": "真消失抽样，需人工复核确认"
+    },
+    {
+      "event_id": 17,
+      "frame": 1694,
+      "zone": "上半野区",
+      "reason": "真消失抽样，需人工复核确认"
+    },
+    {
+      "event_id": 6,
+      "frame": 968,
+      "zone": "中路",
+      "reason": "真消失抽样，需人工复核确认"
+    }
+  ],
+  "total_review_needed": 12
+}

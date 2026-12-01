@@ -160,7 +160,9 @@ class HintPolicy:
             pcm = float(self.cfg["pos_cooldown_ms"])
             dup = False
             for px, py, pt in self._last_pos:
-                if t_ms - pt < pcm and math.hypot(xn - px, yn - py) < pcd:
+                # 时间轴回退时（pt > t_ms），旧记录属于「未来」，不参与冷却判断，
+                # 否则 t_ms - pt 为负会恒小于 pcm，把回退后的正常提醒误判成重复。
+                if 0.0 <= t_ms - pt < pcm and math.hypot(xn - px, yn - py) < pcd:
                     dup = True
                     break
             if dup:
