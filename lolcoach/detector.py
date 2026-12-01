@@ -444,8 +444,13 @@ class FusionDetector:
         self.match_conf_floor = float(f.get("match_conf_floor", 0.55))
         # 队别一致才合并；不一致时保留置信度更高的一方（不硬塞）。
         self.team_mismatch_keep_stronger = bool(f.get("team_mismatch_keep_stronger", True))
+        # 融合最终输出前的同位置去重/跨队冲突消除门限：用「同一英雄中心偏差」
+        # 尺度（相对典型图标半径 r_typ），只消除中心几乎重合的重复，不碰贴邻
+        # 的两个真英雄。默认 0.95，与 ring 的 nms_dist_ratio 对齐。
+        self.final_nms_ratio = float(f.get("final_nms_ratio", 0.95))
         self.stats = {"frames": 0, "ring": 0, "bg": 0, "merged": 0,
-                      "ring_only": 0, "bg_only": 0, "team_mismatch": 0}
+                      "ring_only": 0, "bg_only": 0, "team_mismatch": 0,
+                      "dedup": 0}
         self.last_masks = None
 
     def detect(self, roi_bgr: np.ndarray, keep_masks: bool = False) -> List[Detection]:
@@ -509,7 +514,42 @@ class FusionDetector:
             if bd.conf >= self.bg_only_conf:
                 self.stats["bg_only"] += 1
                 out.append(bd)
-        return out
+        return self._final_nms(out, roi_bgr)
+
+    def _final_nms(self, dets: List[Detection], roi_bgr: np.ndarray) -> List[Detection]:
+        """融合三路（merged / ring_only / bg_only）合并后的最终去重。
+
+        同时解决两个问题：
+        1. **重复检测**：ring 与 bg 对同一英雄各自报出中心略偏的检测，主匹配
+           路径（同队且 < merge_ratio*r_typ）会合并，但队别误判或中心刚好超出
+           门限时残留两枚距离很近的重复；
+        2. **队色冲突**：同一位置 ring 判 enemy、bg 判 ally（或反之），主匹配
+           路径跳过合并、各自保留，导致同一位英雄被双队重复上报。
+
+        门限用「典型图标半径 r_typ」尺度（而非 min(r_i,r_j)）：队色冲突/同一
+        英雄的重复其中心几乎重合（< r_typ），而两个贴邻的真英雄即使图标互相
+        压住，中心距也 > 1 个 r_typ（真实小地图图标不会重叠）。按置信度从高到
+        低贪心保留，队别冲突时只留更强方（等价跨队 NMS）；两后端一致确认的
+        merged 项有 match_conf_floor 托底、置信度更高，冲突时自然胜出。
+        """
+        if len(dets) < 2:
+            return dets
+        r_typ = self._r_typ(roi_bgr)
+        gate = self.final_nms_ratio * r_typ
+        order = sorted(range(len(dets)), key=lambda i: -dets[i].conf)
+        keep: List[Detection] = []
+        for i in order:
+            d = dets[i]
+            dup = False
+            for k in keep:
+                if float(np.hypot(d.x - k.x, d.y - k.y)) < gate:
+                    dup = True
+                    break
+            if dup:
+                self.stats["dedup"] = self.stats.get("dedup", 0) + 1
+                continue
+            keep.append(d)
+        return keep
 
     def summary(self) -> dict:
         return {"backend": "fusion", **self.stats}

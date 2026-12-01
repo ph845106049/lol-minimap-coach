@@ -46,8 +46,9 @@ def _make_det():
     det.bg_only_conf = 0.55
     det.match_conf_floor = 0.55
     det.team_mismatch_keep_stronger = True
+    det.final_nms_ratio = 0.95
     det.stats = {"frames": 0, "ring": 0, "bg": 0, "merged": 0,
-                 "ring_only": 0, "bg_only": 0, "team_mismatch": 0}
+                 "ring_only": 0, "bg_only": 0, "team_mismatch": 0, "dedup": 0}
     return det
 
 
@@ -95,20 +96,54 @@ def test_bg_only_keep():
 
 
 def test_team_mismatch():
-    print("\n[4] 队别不一致时保留置信度更高方")
+    print("\n[4] 队色冲突时保留置信度更高方（不双队重复上报）")
     det = _make_det()
     roi = np.zeros((300, 300, 3), np.uint8)
-    # ring 说是 enemy（conf 0.9），bg 说是 ally（conf 0.7）→ 不合并，各自保留
+    # ring 说是 enemy（conf 0.9），bg 说是 ally（conf 0.7），同一位置。
+    # 修复后：不合并，但最终 NMS 只保留置信度更高的 enemy，杜绝双队重复。
     ring = [_d(100, 100, team="enemy", conf=0.9)]
     bg = [_d(100, 100, team="ally", conf=0.7)]
     out = det._fuse(ring, bg, roi)
-    teams = sorted(d.team for d in out)
-    check("队别不一致不硬合并", len(out) == 2, f"got {len(out)} teams={teams}")
-    check("双方都保留", teams == ["ally", "enemy"], f"{teams}")
+    check("队色冲突合并为 1 条", len(out) == 1, f"got {len(out)}")
+    check("保留置信度更高的 enemy", out[0].team == "enemy",
+          f"team={out[0].team} conf={out[0].conf:.2f}")
+    check("去重计数正确", det.stats["dedup"] == 1, f"dedup={det.stats['dedup']}")
+    # 反向：bg 更强则保留 bg 的队别
+    det2 = _make_det()
+    ring2 = [_d(100, 100, team="enemy", conf=0.5)]
+    bg2 = [_d(100, 100, team="ally", conf=0.9)]
+    out2 = det2._fuse(ring2, bg2, roi)
+    check("冲突时保留更强方（bg=ally）",
+          len(out2) == 1 and out2[0].team == "ally",
+          f"out2={[(d.team, d.conf) for d in out2]}")
+
+
+def test_duplicate_dedup():
+    print("\n[5] 三路合并后的重复检测与队色冲突消除")
+    det = _make_det()
+    roi = np.zeros((300, 300, 3), np.uint8)
+    # r_typ = 0.03 * 300 = 9；merge gate = 1.15*9 = 10.35；final gate = 0.95*9 = 8.55
+    # 队色冲突场景：同一位置 ring 判 enemy、bg 判 ally，主匹配因队别不一致跳过
+    # 合并，残留两枚中心贴近（距 6 < final gate）但队别不同的检测 → 最终 NMS
+    # 应只保留置信度更高方，且不产生双队重复。
+    ring = [_d(100, 100, team="enemy", conf=0.80, r=9.0)]
+    bg = [_d(106, 100, team="ally", conf=0.70, r=9.0)]
+    out = det._fuse(ring, bg, roi)
+    check("队色冲突的贴近两条去重为 1 条", len(out) == 1,
+          f"got {len(out)} {[(round(d.x),round(d.y),d.team,d.conf) for d in out]}")
+    check("去重后保留置信度更高的 enemy", out[0].team == "enemy" and out[0].conf == 0.80,
+          f"team={out[0].team} conf={out[0].conf}")
+    check("去重计数正确", det.stats["dedup"] == 1, f"dedup={det.stats['dedup']}")
+    # 两个不同英雄中心距 20 > final gate 8.55，不应被误删
+    det3 = _make_det()
+    ring3 = [_d(100, 100, conf=0.80, r=9.0), _d(120, 100, conf=0.75, r=9.0)]
+    bg3 = []
+    out3 = det3._fuse(ring3, bg3, roi)
+    check("两个真英雄不被误合并", len(out3) == 2, f"got {len(out3)}")
 
 
 def test_backend_registration():
-    print("\n[5] backend 注册与默认值")
+    print("\n[6] backend 注册与默认值")
     from lolcoach.config import load_config
     from lolcoach.detector import build_detector
     cfg = load_config(None)
@@ -117,11 +152,13 @@ def test_backend_registration():
     check("build_detector 返回 FusionDetector", isinstance(det, FusionDetector))
     check("fusion 配置段存在且有默认值",
           cfg["detector"]["fusion"]["merge_ratio"] == 1.15)
+    check("final_nms_ratio 默认值存在",
+          cfg["detector"]["fusion"]["final_nms_ratio"] == 0.95)
     check("summary 带 backend 标记", det.summary()["backend"] == "fusion")
 
 
 def test_end_to_end_recall():
-    print("\n[6] 端到端：合成素材上 fusion 召回不低于任一单后端")
+    print("\n[7] 端到端：合成素材上 fusion 召回不低于任一单后端")
     try:
         import cv2
         from tools.make_synthetic import make_synthetic
@@ -186,6 +223,7 @@ def main() -> int:
     test_ring_only_backfill()
     test_bg_only_keep()
     test_team_mismatch()
+    test_duplicate_dedup()
     test_backend_registration()
     test_end_to_end_recall()
     print("-" * 62)

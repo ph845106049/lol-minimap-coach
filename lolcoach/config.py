@@ -132,6 +132,7 @@ DEFAULTS: Dict[str, Any] = {
             "bg_only_conf": 0.55,      # bg 单独报（ring 未报）的最低置信度
             "match_conf_floor": 0.55,  # 两后端都报时的最终置信度下限
             "team_mismatch_keep_stronger": True,  # 队别不一致时保留置信度更高方
+            "final_nms_ratio": 0.95,   # 融合输出前去重/跨队冲突门限（相对典型图标半径 r_typ）
         },
         "yolo": {            "weights": "",           # 自定义 .pt 路径（需自行训练）
             "device": "auto",        # auto | cpu | 0
