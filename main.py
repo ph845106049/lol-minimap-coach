@@ -391,8 +391,8 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--config", default=None, help="JSON 配置覆盖")
     h.add_argument("--roi", default=None)
     h.add_argument("--roi-json", default=None)
-    h.add_argument("--backend", choices=["ring", "color", "bg", "yolo", "fusion"], default="bg",
-                   help="默认 bg（最新背景差分后端）")
+    h.add_argument("--backend", choices=["ring", "color", "bg", "yolo", "fusion"], default="ring",
+                   help="默认 ring（阶段六实测精确率最高）")
     h.add_argument("--start", type=float, default=0.0)
     h.add_argument("--end", type=float, default=0.0)
     h.add_argument("--max-frames", type=int, default=0)
@@ -434,7 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--config", default=None)
     rp.add_argument("--roi", default=None)
     rp.add_argument("--roi-json", default=None)
-    rp.add_argument("--backend", choices=["ring", "color", "bg", "yolo", "fusion"], default="bg")
+    rp.add_argument("--backend", choices=["ring", "color", "bg", "yolo", "fusion"], default="ring")
     rp.add_argument("--start", type=float, default=0.0, help="起始秒")
     rp.add_argument("--end", type=float, default=0.0, help="结束秒（0=到片尾）")
     rp.add_argument("--max-frames", type=int, default=0)

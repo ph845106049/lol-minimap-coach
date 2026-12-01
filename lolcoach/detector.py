@@ -444,10 +444,10 @@ class FusionDetector:
         self.match_conf_floor = float(f.get("match_conf_floor", 0.55))
         # 队别一致才合并；不一致时保留置信度更高的一方（不硬塞）。
         self.team_mismatch_keep_stronger = bool(f.get("team_mismatch_keep_stronger", True))
-        # 融合最终输出前的同位置去重/跨队冲突消除门限：用「同一英雄中心偏差」
-        # 尺度（相对典型图标半径 r_typ），只消除中心几乎重合的重复，不碰贴邻
-        # 的两个真英雄。默认 0.95，与 ring 的 nms_dist_ratio 对齐。
-        self.final_nms_ratio = float(f.get("final_nms_ratio", 0.95))
+        # 融合最终输出前的同位置去重/跨队冲突消除门限：用「实际图标半径」
+        # min(r_i,r_j) 尺度，与 bghero._dedup 的 dedup_k 对齐（重复对 0.94~1.47、
+        # 贴邻真英雄 1.84+，取 1.6 有余量）。
+        self.final_nms_ratio = float(f.get("final_nms_ratio", 1.6))
         self.stats = {"frames": 0, "ring": 0, "bg": 0, "merged": 0,
                       "ring_only": 0, "bg_only": 0, "team_mismatch": 0,
                       "dedup": 0}
@@ -519,30 +519,43 @@ class FusionDetector:
     def _final_nms(self, dets: List[Detection], roi_bgr: np.ndarray) -> List[Detection]:
         """融合三路（merged / ring_only / bg_only）合并后的最终去重。
 
-        同时解决两个问题：
-        1. **重复检测**：ring 与 bg 对同一英雄各自报出中心略偏的检测，主匹配
-           路径（同队且 < merge_ratio*r_typ）会合并，但队别误判或中心刚好超出
-           门限时残留两枚距离很近的重复；
+        同时解决三个问题：
+        1. **重复检测**：ring 与 bg（或同一后端）对同一英雄报出中心略偏的多个
+           检测，主匹配路径（同队且 < merge_ratio*r_typ）会合并一部分，但中心
+           刚好超出门限、或队别误判时会残留距离很近的重复；
         2. **队色冲突**：同一位置 ring 判 enemy、bg 判 ally（或反之），主匹配
-           路径跳过合并、各自保留，导致同一位英雄被双队重复上报。
+           跳过合并、各自保留，导致同一位英雄被双队重复上报；
+        3. **unknown 队别归一**：bg 在描边色相不明显（被迷雾压暗/己方灰描边）
+           时返回 "unknown"，它不能作为独立的第三个阵营参与下游 tracker/事件，
+           否则同一英雄会以 enemy + unknown 双身份出现。
 
-        门限用「典型图标半径 r_typ」尺度（而非 min(r_i,r_j)）：队色冲突/同一
-        英雄的重复其中心几乎重合（< r_typ），而两个贴邻的真英雄即使图标互相
-        压住，中心距也 > 1 个 r_typ（真实小地图图标不会重叠）。按置信度从高到
-        低贪心保留，队别冲突时只留更强方（等价跨队 NMS）；两后端一致确认的
-        merged 项有 match_conf_floor 托底、置信度更高，冲突时自然胜出。
+        门限用「实际图标半径」尺度 min(r_i, r_j)（与 bghero._dedup 的 dedup_k
+        对齐）：图标半径实测 12~21px，重复对的圆心距落在 0.94~1.47 个 min(r)，
+        两个贴邻的真英雄落在 1.84 以上，取 1.6 有余量。按置信度从高到低贪心：
+
+        - 同队重复：直接去重，保留置信度更高方；
+        - 跨队冲突：保留「队别更确定 + 置信度更高」的一方。enemy/ally 明确，
+          unknown 视为未定让位；两方都明确时按置信度比较。
         """
         if len(dets) < 2:
             return dets
-        r_typ = self._r_typ(roi_bgr)
-        gate = self.final_nms_ratio * r_typ
-        order = sorted(range(len(dets)), key=lambda i: -dets[i].conf)
+        # 队别确定性：enemy/ally 明确（rank 0），unknown 未定（rank 1）。
+        # 排序先按队别确定性（明确优先），再按置信度降序，这样 unknown 与明确
+        # 队别冲突时，明确方先被保留，unknown 后来者被去重让位。
+        def _team_rank(t: str) -> int:
+            return 0 if t in ("enemy", "ally") else 1
+
+        order = sorted(range(len(dets)),
+                       key=lambda i: (_team_rank(dets[i].team), -dets[i].conf))
         keep: List[Detection] = []
         for i in order:
             d = dets[i]
             dup = False
             for k in keep:
-                if float(np.hypot(d.x - k.x, d.y - k.y)) < gate:
+                scale = min(d.r, k.r)
+                if float(np.hypot(d.x - k.x, d.y - k.y)) < self.final_nms_ratio * scale:
+                    # 同队 → 必去重；跨队 → 当前这条让位（keep 中已有方或因队别
+                    # 更确定、或因同样确定且置信度更高而先被保留）。
                     dup = True
                     break
             if dup:

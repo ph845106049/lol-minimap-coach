@@ -29,7 +29,7 @@ DEFAULTS: Dict[str, Any] = {
         "relocate_min_iou": 0.55,   # 新框与此前框的 IoU 低于此值时不接受（防跳变）
     },
     "detector": {
-        "backend": "bg",             # 真实客户端推荐：bg（静态背景差分+判别器）| ring | color（合成素材）| yolo
+        "backend": "ring",           # 真实客户端推荐：ring（阶段六实测精确率最高）| bg | color（合成素材）| yolo | fusion
         # bg 后端：开局自校准静态背景，差分找动态覆盖物，再用线性判别器剔除非英雄
         "bg": {
             "model": "models/bg_lr.json",
@@ -132,7 +132,7 @@ DEFAULTS: Dict[str, Any] = {
             "bg_only_conf": 0.55,      # bg 单独报（ring 未报）的最低置信度
             "match_conf_floor": 0.55,  # 两后端都报时的最终置信度下限
             "team_mismatch_keep_stronger": True,  # 队别不一致时保留置信度更高方
-            "final_nms_ratio": 0.95,   # 融合输出前去重/跨队冲突门限（相对典型图标半径 r_typ）
+            "final_nms_ratio": 1.6,    # 融合输出前去重/跨队冲突门限（相对较小图标半径 min(r_i,r_j)）
         },
         "yolo": {            "weights": "",           # 自定义 .pt 路径（需自行训练）
             "device": "auto",        # auto | cpu | 0
