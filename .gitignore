@@ -14,6 +14,11 @@ data/*
 !data/real/
 data/real/*
 !data/real/*.json
+# 回归数据集：标注 JSON 与说明文档要提交，视频/帧仍排除
+!data/regression/
+data/regression/*
+!data/regression/**/*.json
+!data/regression/**/*.md
 
 # ---- 编辑器/系统 ----
 .vscode/

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .events import MOVE, VANISH, zone_of
 
@@ -22,6 +22,11 @@ DEFAULTS = {
     # 误报，但也会漏掉“短暂露头且几乎没移动”的真英雄，这是刻意的保守取舍。
     "require_motion": True,
     "cooldown_ms": 6000,
+    # 位置冷却（修复重复提醒）：tracker 碎片化会让同一英雄被拆成多个 slot，
+    # 按 slot_id 冷却失效。这里额外按「最后可见位置」冷却：同一位置附近
+    # （归一化距离 < pos_cooldown_dist）在 pos_cooldown_ms 内只提示一次。
+    "pos_cooldown_ms": 8000,
+    "pos_cooldown_dist": 0.10,
     "skip_video_end": True,
     # 推测区域只用于显示语义，步长不是距离或位置预测。
     "direction_zone_step": 0.18,
@@ -91,6 +96,8 @@ class HintPolicy:
         self.cfg.update(source.get("policy", source) or {})
         self._last_move: Dict[int, dict] = {}
         self._last_emit_ms: Dict[int, float] = {}
+        # 位置冷却：最近展示提示的 (x_norm, y_norm, t_ms)，按位置去重
+        self._last_pos: List[Tuple[float, float, float]] = []
         self.stats = Counter()
 
     def update(self, events: List[dict]) -> List[dict]:
@@ -146,7 +153,24 @@ class HintPolicy:
             if last is not None and t_ms - last < float(self.cfg["cooldown_ms"]):
                 self.stats["filtered_cooldown"] += 1
                 continue
+            # 位置冷却：同一位置附近短时间内已提示过（tracker 碎片化的重复提醒）
+            xn = float(ev.get("x_norm", 0.0) or 0.0)
+            yn = float(ev.get("y_norm", 0.0) or 0.0)
+            pcd = float(self.cfg["pos_cooldown_dist"])
+            pcm = float(self.cfg["pos_cooldown_ms"])
+            dup = False
+            for px, py, pt in self._last_pos:
+                if t_ms - pt < pcm and math.hypot(xn - px, yn - py) < pcd:
+                    dup = True
+                    break
+            if dup:
+                self.stats["filtered_pos_cooldown"] += 1
+                continue
             self._last_emit_ms[sid] = t_ms
+            self._last_pos.append((xn, yn, t_ms))
+            # 只保留最近一段时间的记录，避免无限增长
+            self._last_pos = [(px, py, pt) for px, py, pt in self._last_pos
+                              if t_ms - pt < pcm]
             out.append(make_hint(ev, move, self.cfg))
             self.stats["shown"] += 1
         return out
@@ -155,6 +179,7 @@ class HintPolicy:
         """时间轴重开（循环回放 / 换视频）时清掉跨段状态，统计量保留。"""
         self._last_move.clear()
         self._last_emit_ms.clear()
+        self._last_pos.clear()
 
     def summary(self) -> dict:
         raw = self.stats["enemy_vanish_seen"]

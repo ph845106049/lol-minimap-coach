@@ -1,0 +1,24 @@
+{
+ "frames_evaluated": 450,
+ "gt_total": 4415,
+ "tp": 3860,
+ "fp": 190,
+ "fn": 555,
+ "precision": 0.9531,
+ "recall": 0.8743,
+ "f1": 0.912,
+ "team_accuracy": 0.9972,
+ "mean_pos_err_px": 1.45,
+ "p95_pos_err_px": 9.04,
+ "mean_pos_err_norm": 0.00483,
+ "id_switch_rate": 0.0,
+ "dist_thresh_px": 12.0,
+ "per_team_recall": {
+  "enemy": 0.8157,
+  "ally": 0.9307
+ },
+ "backend": "color",
+ "video": "data/bench.mp4",
+ "detect_ms_mean": 1.188,
+ "frames": 450
+}

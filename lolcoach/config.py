@@ -208,6 +208,8 @@ DEFAULTS: Dict[str, Any] = {
             "min_duration_ms": 800,
             "require_motion": True,
             "cooldown_ms": 6000,
+            "pos_cooldown_ms": 8000,
+            "pos_cooldown_dist": 0.10,
             "skip_video_end": True,
             "direction_zone_step": 0.18,
         },
